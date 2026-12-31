@@ -16,6 +16,10 @@ done
 mkdir -p "$ROOT/data/logs" "$ROOT/login"
 
 # Start PostgreSQL / Redis via SysV init (no systemd required).
+# Fresh apt installs may have no cluster yet; create the default 17/main cluster.
+if ! pg_lsclusters 2>/dev/null | grep -q '^17 '; then
+  pg_createcluster 17 main
+fi
 pg_isready -h "$ZITADEL_DATABASE_POSTGRES_HOST" -p "$ZITADEL_DATABASE_POSTGRES_PORT" >/dev/null 2>&1 \
   || service postgresql start
 redis-cli ping >/dev/null 2>&1 || service redis-server start

@@ -12,7 +12,7 @@ processes:
       restart: on_failure
     readiness_probe:
       exec:
-        command: ["zitadel", "ready"]
+        command: "zitadel ready"
       initial_delay_seconds: 3
       period_seconds: 5
       timeout_seconds: 15
