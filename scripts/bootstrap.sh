@@ -42,6 +42,18 @@ if [[ ! -f "$ROOT/config/secrets.env" ]]; then
   echo "generated config/secrets.env"
 fi
 
+# System API user keypair: ZITADEL v4 System API is authenticated with a
+# self-signed RS256 JWT, not a PAT. Only the public key is given to ZITADEL.
+if [[ ! -f "$ROOT/data/system-user-1.pem" ]]; then
+  openssl genrsa -traditional -out "$ROOT/data/system-user-1.pem" 2048
+  chmod 600 "$ROOT/data/system-user-1.pem"
+  echo "generated data/system-user-1.pem"
+fi
+if [[ ! -f "$ROOT/data/system-user-1.pub" ]]; then
+  openssl rsa -in "$ROOT/data/system-user-1.pem" -pubout -out "$ROOT/data/system-user-1.pub"
+  echo "generated data/system-user-1.pub"
+fi
+
 # shellcheck disable=SC1091
 set -a; source "$ROOT/config/secrets.env"; set +a
 
