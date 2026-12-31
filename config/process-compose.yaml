@@ -12,7 +12,7 @@ processes:
       restart: on_failure
     readiness_probe:
       http_get:
-        host: localhost
+        host: ${HONLADER_DOMAIN}
         port: ${HONLADER_EXTERNAL_PORT}
         path: /debug/ready
       initial_delay_seconds: 3
