@@ -10,4 +10,4 @@ set -a; source "$ROOT/config/defaults.env"
 [[ -f "$ROOT/config/secrets.env" ]] && source "$ROOT/config/secrets.env"
 set +a
 
-exec process-compose down -f "$ROOT/config/process-compose.yaml"
+exec process-compose -f "$ROOT/config/process-compose.yaml" down

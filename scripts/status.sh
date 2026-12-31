@@ -10,7 +10,7 @@ set -a; source "$ROOT/config/defaults.env"
 [[ -f "$ROOT/config/secrets.env" ]] && source "$ROOT/config/secrets.env"
 set +a
 
-process-compose list -f "$ROOT/config/process-compose.yaml" || true
+process-compose -f "$ROOT/config/process-compose.yaml" list || true
 
 echo "--- health ---"
 if curl -fsS "http://localhost:${HONLADER_EXTERNAL_PORT}/.well-known/openid-configuration" \
