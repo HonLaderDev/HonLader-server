@@ -11,8 +11,10 @@ processes:
     availability:
       restart: on_failure
     readiness_probe:
-      exec:
-        command: "zitadel ready"
+      http_get:
+        host: localhost
+        port: ${HONLADER_EXTERNAL_PORT}
+        path: /debug/ready
       initial_delay_seconds: 3
       period_seconds: 5
       timeout_seconds: 15

@@ -57,6 +57,10 @@ done
 if [[ ! -f "$ROOT/login/server.mjs" ]]; then
   [[ -f "$ZITADEL_LOGIN_ARCHIVE" ]] || { echo "missing login archive: $ZITADEL_LOGIN_ARCHIVE" >&2; exit 1; }
   tar -xzf "$ZITADEL_LOGIN_ARCHIVE" -C "$ROOT/login"
+  # server.mjs resolves ./next-server.js and .next/ relative to its own directory.
+  # Symlink .next (do not copy) so pnpm's relative symlinks inside .next/node_modules resolve.
+  cp "$ROOT/login/apps/login/next-server.js" "$ROOT/login/next-server.js"
+  ln -s apps/login/.next "$ROOT/login/.next"
   echo "extracted Login V2 into $ROOT/login"
 fi
 
