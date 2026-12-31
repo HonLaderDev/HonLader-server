@@ -1,0 +1,41 @@
+# HonLader local stack (no Docker, no systemd) / 本地服务栈（无 Docker、无 systemd）
+# Started by scripts/start.sh, which loads config/defaults.env and config/secrets.env.
+version: "0.5"
+
+processes:
+  # ZITADEL v4 API + Console: OIDC Provider, all env vars exported by start.sh
+  zitadel:
+    command: zitadel start-from-init --masterkeyFromEnv --tlsMode disabled --init-projections
+    working_dir: "${HONLADER_ROOT}"
+    log_location: "${HONLADER_ROOT}/data/logs/zitadel.log"
+    availability:
+      restart: on_failure
+    readiness_probe:
+      exec:
+        command: ["zitadel", "ready"]
+      initial_delay_seconds: 3
+      period_seconds: 5
+      timeout_seconds: 15
+      success_threshold: 1
+      failure_threshold: 30
+
+  # Official prebuilt Login V2 (Next.js standalone) / 官方预构建 Login V2
+  login:
+    working_dir: "${HONLADER_ROOT}/login"
+    command: sh ./entrypoint.sh node server.mjs
+    log_location: "${HONLADER_ROOT}/data/logs/login.log"
+    depends_on:
+      zitadel:
+        condition: process_healthy
+    availability:
+      restart: on_failure
+    readiness_probe:
+      http_get:
+        host: localhost
+        port: ${HONLADER_LOGIN_PORT}
+        path: /ui/v2/login/healthy
+      initial_delay_seconds: 2
+      period_seconds: 5
+      timeout_seconds: 5
+      success_threshold: 1
+      failure_threshold: 30

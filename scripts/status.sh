@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+# Show process-compose state and HTTP health endpoints / 查看进程与 HTTP 健康状态。
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+export HONLADER_ROOT="$ROOT"
+
+# shellcheck disable=SC1091
+set -a; source "$ROOT/config/defaults.env"
+[[ -f "$ROOT/config/secrets.env" ]] && source "$ROOT/config/secrets.env"
+set +a
+
+process-compose list -f "$ROOT/config/process-compose.yaml" || true
+
+echo "--- health ---"
+if curl -fsS "http://localhost:${HONLADER_EXTERNAL_PORT}/.well-known/openid-configuration" \
+  | python3 -c 'import sys,json; print("ZITADEL issuer:", json.load(sys.stdin)["issuer"])' 2>/dev/null; then
+  :
+else
+  echo "ZITADEL discovery: DOWN"
+fi
+
+if curl -fsS "http://localhost:${HONLADER_LOGIN_PORT}/ui/v2/login/healthy" >/dev/null 2>&1; then
+  echo "Login V2: OK"
+else
+  echo "Login V2: DOWN"
+fi

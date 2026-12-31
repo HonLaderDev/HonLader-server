@@ -1,0 +1,51 @@
+#!/usr/bin/env bash
+# One-time local bootstrap: system services, databases, secrets, Login V2 archive.
+# 一次性本地初始化：系统服务、数据库、密钥、Login V2 解压。
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+export HONLADER_ROOT="$ROOT"
+
+# shellcheck disable=SC1091
+source "$ROOT/config/defaults.env"
+
+for cmd in zitadel process-compose node psql redis-cli openssl tar; do
+  command -v "$cmd" >/dev/null || { echo "missing command: $cmd" >&2; exit 1; }
+done
+
+mkdir -p "$ROOT/data/logs" "$ROOT/login"
+
+# Start PostgreSQL / Redis via SysV init (no systemd required).
+pg_isready -h "$ZITADEL_DATABASE_POSTGRES_HOST" -p "$ZITADEL_DATABASE_POSTGRES_PORT" >/dev/null 2>&1 \
+  || service postgresql start
+redis-cli ping >/dev/null 2>&1 || service redis-server start
+
+# Generate local secrets from the tracked template.
+if [[ ! -f "$ROOT/config/secrets.env" ]]; then
+  sed \
+    -e "s/^ZITADEL_MASTERKEY=.*/ZITADEL_MASTERKEY=$(openssl rand -hex 16)/" \
+    -e "s/^ZITADEL_SESSION_COOKIE_SECRET=.*/ZITADEL_SESSION_COOKIE_SECRET=$(openssl rand -hex 32)/" \
+    "$ROOT/config/secrets.env.example" > "$ROOT/config/secrets.env"
+  chmod 600 "$ROOT/config/secrets.env"
+  echo "generated config/secrets.env"
+fi
+
+# shellcheck disable=SC1091
+set -a; source "$ROOT/config/secrets.env"; set +a
+
+su postgres -c "psql -v ON_ERROR_STOP=1 -c \"ALTER USER postgres WITH PASSWORD '${ZITADEL_DATABASE_POSTGRES_ADMIN_PASSWORD}';\""
+
+for db in "$ZITADEL_DATABASE_POSTGRES_DATABASE" honlader_app; do
+  if ! su postgres -c "psql -tAc \"SELECT 1 FROM pg_database WHERE datname='${db}'\"" | grep -q 1; then
+    su postgres -c "createdb '${db}'"
+    echo "created database: $db"
+  fi
+done
+
+if [[ ! -f "$ROOT/login/server.mjs" ]]; then
+  [[ -f "$ZITADEL_LOGIN_ARCHIVE" ]] || { echo "missing login archive: $ZITADEL_LOGIN_ARCHIVE" >&2; exit 1; }
+  tar -xzf "$ZITADEL_LOGIN_ARCHIVE" -C "$ROOT/login"
+  echo "extracted Login V2 into $ROOT/login"
+fi
+
+echo "bootstrap OK; start with: bash scripts/start.sh"

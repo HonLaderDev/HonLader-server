@@ -1,0 +1,4 @@
+/config/secrets.env
+/data/
+/login/
+*.log
