@@ -32,7 +32,7 @@ payload="$(printf '%s' "$body" | sed '$d')"
 
 if [[ "$code" == "200" ]]; then
   echo "added domain '$DOMAIN' to instance $INSTANCE_ID"
-elif printf '%s' "$payload" | grep -q 'DomainAlreadyExists'; then
+elif printf '%s' "$payload" | grep -q '"code":"already_exists"'; then
   echo "domain '$DOMAIN' already exists on instance $INSTANCE_ID"
 else
   echo "AddCustomDomain failed (HTTP $code): $payload" >&2
