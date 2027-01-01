@@ -109,13 +109,13 @@ python3 honlader_server.py <数据目录> --reset-admin-password
 
 ## 与 orckit 配合
 
-在 `/root/workspace/orc/orckit.yaml` 中把 HonLader-server 作为单个进程托管：
+在 orckit 工作区（例如与代码仓库平级的 `~/orc`）的 `orckit.yaml` 中把 HonLader-server 作为单个进程托管，全部使用相对路径：
 
 ```yaml
 processes:
   honlader-server:
-    command: python3 /path/to/HonLader-server/honlader_server.py /path/to/data-dir
-    cwd: /root/workspace/orc
+    command: python3 ../HonLaderDev/HonLader-server/honlader_server.py ./HonLader-server
+    cwd: .
     url: http://localhost:8080/ui/console/
     ports: [8080, 8081, 3000, 5432, 6379]
     ready:
