@@ -56,6 +56,8 @@ CONFIG_KEYS = {
     "roles.zitadel": "HONLADER_ROLE_ZITADEL",
     "roles.login": "HONLADER_ROLE_LOGIN",
     "roles.console_bff": "HONLADER_ROLE_CONSOLE_BFF",
+    "roles.ops": "HONLADER_ROLE_OPS",
+    "roles.mcp": "HONLADER_ROLE_MCP",
     "endpoints.postgres_host": "HONLADER_PG_HOST",
     "endpoints.postgres_port": "HONLADER_PG_PORT_REMOTE",
     "endpoints.redis_host": "HONLADER_REDIS_HOST",
@@ -72,9 +74,17 @@ CONFIG_KEYS = {
     "network.redis_port": "HONLADER_REDIS_PORT",
     "network.extra_domains": "HONLADER_EXTRA_DOMAINS",
     "network.local_bind": "HONLADER_LOCAL_BIND",
+    "network.ops_port": "HONLADER_OPS_PORT",
+    "network.mcp_host": "HONLADER_MCP_HOST",
+    "network.mcp_port": "HONLADER_MCP_PORT",
     "paths.console_bff_root": "CONSOLE_BFF_ROOT",
     "paths.console_web_dist": "CONSOLE_WEB_DIST",
     "paths.login_archive": "ZITADEL_LOGIN_ARCHIVE",
+    "paths.mcp_root": "HONLADER_MCP_ROOT",
+    "mcp.public_url": "CONSOLE_MCP_PUBLIC_URL",
+    "mcp.allowed_origins": "CONSOLE_MCP_ALLOWED_ORIGINS",
+    "mcp.authorization_issuer": "HONLADER_MCP_AUTHORIZATION_ISSUER",
+    "mcp.service_identity_ref": "HONLADER_MCP_SERVICE_IDENTITY_REF",
     "postgres.database": "ZITADEL_DATABASE_POSTGRES_DATABASE",
     "postgres.admin_user": "ZITADEL_DATABASE_POSTGRES_ADMIN_USERNAME",
     "postgres.user": "ZITADEL_DATABASE_POSTGRES_USER_USERNAME",
@@ -98,6 +108,8 @@ roles:
   zitadel: true             # 本机 ZITADEL
   login: true               # 本机 Login V2
   console_bff: true         # 本机 Console BFF
+  ops: false                # 本机受控运维组件（仅回环地址，供 MCP 运维工具调度）
+  mcp: false                # 本机托管远程 MCP 进程（仅 MCP 节点可单独开启）
 
 # 远端地址：对应角色设为 false 时必须填写（各设备使用同一份 config.yaml 与 secrets.env）
 endpoints:
@@ -120,12 +132,23 @@ network:
   redis_port: 6379              # 本实例 Redis 端口
   extra_domains: [127.0.0.1]    # 额外绑定域名，启动时通过 System API 自动注册，可写多个
   local_bind: 127.0.0.1         # 本机数据库/Redis 监听地址（仅内部通信）
+  ops_port: 9091               # 受控运维组件内部端口（仅回环地址）
+  mcp_host: 127.0.0.1          # 远程 MCP 内部监听地址（仅内部通信）
+  mcp_port: 9092               # 远程 MCP 内部端口，由 HTTPS 反代转发 /mcp
 
 # 路径：留空则自动按启动器所在仓库的兄弟目录推导
 paths:
   console_bff_root:             # Console BFF 源码目录，默认 ../HonLader-console-bff
   console_web_dist:             # 前端原子发布目录，默认 ../HonLader-console-web/dist
   login_archive:                # 官方 Login V2 压缩包，默认 <数据目录>/zitadel-login.tar.gz
+  mcp_root:                     # 远程 MCP 源码目录，默认 ../HonLader-mcp
+
+# 远程 MCP：仅 roles.mcp: true 时生效，公开地址必须是 HTTPS 且以 /mcp 结尾
+mcp:
+  public_url:                   # 例 https://mcp.example.com/mcp
+  allowed_origins:              # 逗号分隔的浏览器 Origin 白名单
+  authorization_issuer:         # 授权服务 issuer，默认使用 network.domain + external_port
+  service_identity_ref:         # 服务身份凭据引用说明；真实密钥只放 secrets.env
 
 # PostgreSQL：数据固定存放在 <数据目录>/data/pg，账号密码见 secrets.env
 postgres:
@@ -158,9 +181,15 @@ ZITADEL_LOGIN_CLIENT_PAT=
 # Console BFF 服务端机密（由 setup-zitadel.sh 写入，禁止下发浏览器）
 CONSOLE_CLIENT_ID=
 CONSOLE_CLIENT_SECRET=
-CONSOLE_MACHINE_PAT=
 CONSOLE_SESSION_ENCRYPTION_KEY=
 CONSOLE_POSTGRES_DSN=
+
+# 目标端受控运维组件共享凭据（由启动器自动生成，禁止下发客户端）
+CONSOLE_MCP_OPS_TOKEN={ops_token}
+
+# 仅 MCP 节点需要的独立服务身份凭据（不属于普通实例）
+HONLADER_MCP_SERVICE_CLIENT_ID=
+HONLADER_MCP_SERVICE_CLIENT_SECRET=
 """
 
 
@@ -350,6 +379,8 @@ class Runtime:
         cfg = self.cfg
         self.roles = {name: cfg.get(f"HONLADER_ROLE_{name.upper()}", "true").lower() == "true"
                       for name in ("postgres", "redis", "zitadel", "login", "console_bff")}
+        self.roles["ops"] = cfg.get("HONLADER_ROLE_OPS", "false").lower() == "true"
+        self.roles["mcp"] = cfg.get("HONLADER_ROLE_MCP", "false").lower() == "true"
 
         domain = cfg.get("HONLADER_DOMAIN", "localhost")
         bind = cfg.get("HONLADER_LOCAL_BIND", "localhost")
@@ -371,19 +402,34 @@ class Runtime:
         login_base = cfg.get("HONLADER_LOGIN_BASE_URI") or f"http://{domain}:{login_port}/ui/v2/login/"
         bff_url = cfg.get("HONLADER_CONSOLE_BFF_URL") or zitadel_ext
 
-        required = {
-            "endpoints.postgres_host": pg_host,
-            "endpoints.redis_host": redis_host,
-            "endpoints.zitadel_api_url": zitadel_api,
-        }
+        mcp_only = self.roles["mcp"] and not any(
+            self.roles[k] for k in ("postgres", "redis", "zitadel", "login", "console_bff"))
+        if mcp_only:
+            required = {
+                "endpoints.zitadel_external_url": zitadel_ext,
+                "endpoints.console_bff_url": cfg.get("HONLADER_CONSOLE_BFF_URL", ""),
+            }
+        else:
+            required = {
+                "endpoints.postgres_host": pg_host,
+                "endpoints.redis_host": redis_host,
+                "endpoints.zitadel_api_url": zitadel_api,
+            }
         missing = [k for k, v in required.items() if not v]
         if missing:
             raise RuntimeError(f"以下角色未在本机运行，需在 config.yaml endpoints 中填写: {', '.join(missing)}")
+        if self.roles["mcp"] and not cfg.get("CONSOLE_MCP_PUBLIC_URL"):
+            raise RuntimeError("roles.mcp 开启时必须在 config.yaml mcp.public_url 填写 HTTPS 公开地址")
 
         issuer = zitadel_ext
         env = os.environ.copy()
         env.update(cfg)
         env.update(self.secrets)
+        # Do not pass legacy Console machine credentials to child processes.
+        # 兼容旧的配置文件，子进程不再接收旧版 Console 机器凭据。
+        for key in list(env):
+            if key == "CONSOLE_MACHINE_PAT" or (key.startswith("CONSOLE_") and key.endswith("_WRITE_PAT")):
+                env.pop(key)
         env.update({
             "HONLADER_DOMAIN": domain,
             "HONLADER_LOCAL_BIND": bind,
@@ -436,7 +482,18 @@ class Runtime:
             "CONSOLE_POST_LOGOUT_REDIRECT_URI": f"{issuer}/ui/console/signedout",
             "CONSOLE_REDIS_ADDR": f"{redis_host}:{redis_port}",
             "CONSOLE_REDIS_KEY_PREFIX": f"{stack}-console:",
+            "HONLADER_OPS_HOST": bind,
+            "HONLADER_OPS_PORT": cfg.get("HONLADER_OPS_PORT", "9091"),
+            "HONLADER_MCP_HOST": cfg.get("HONLADER_MCP_HOST", "127.0.0.1"),
+            "HONLADER_MCP_PORT": cfg.get("HONLADER_MCP_PORT", "9092"),
+            "CONSOLE_MCP_BASE_URL": issuer,
+            "CONSOLE_MCP_REMOTE_ENABLED": "true" if self.roles["mcp"] else "false",
         })
+        if self.roles["ops"]:
+            env["CONSOLE_MCP_OPS_URL"] = f"http://{bind}:{cfg.get('HONLADER_OPS_PORT', '9091')}"
+            env["CONSOLE_MCP_OPS_TOKEN"] = self.secrets.get("CONSOLE_MCP_OPS_TOKEN", "")
+        elif cfg.get("CONSOLE_MCP_OPS_URL"):
+            env["CONSOLE_MCP_OPS_URL"] = cfg["CONSOLE_MCP_OPS_URL"]
         env.setdefault("ZITADEL_LOCAL_ADMIN_PASSWORD", "Admin123!Local")
         env["CONSOLE_BFF_ROOT"] = str(self._resolve_path(
             cfg.get("CONSOLE_BFF_ROOT"), REPO.parent / "HonLader-console-bff"))
@@ -451,6 +508,9 @@ class Runtime:
             dsn = f"postgres://postgres:{pw}@{pg_host}:{pg_port}/honlader_console?sslmode=disable"
         env["CONSOLE_POSTGRES_DSN"] = dsn
         env["CONSOLE_STATIC_ROOT"] = env["CONSOLE_WEB_DIST"]
+        env.setdefault("CONSOLE_KEY_DIR", str(self.data / "console-keys"))
+        env["HONLADER_MCP_ROOT"] = str(self._resolve_path(
+            cfg.get("HONLADER_MCP_ROOT"), REPO.parent / "HonLader-mcp"))
         self.env = env
 
     @staticmethod
@@ -487,9 +547,16 @@ class Runtime:
         if not self.secrets_file.is_file():
             write_secrets(self.secrets_file, SECRETS_TEMPLATE.format(
                 masterkey=pysecrets.token_hex(16),
-                cookie_secret=pysecrets.token_hex(32)))
+                cookie_secret=pysecrets.token_hex(32),
+                ops_token=pysecrets.token_hex(32)))
             log(f"已生成敏感配置 {self.secrets_file}")
         self.load()
+        if self.roles["ops"] and not self.secrets.get("CONSOLE_MCP_OPS_TOKEN"):
+            with self.secrets_file.open("a", encoding="utf-8") as fh:
+                fh.write(f"CONSOLE_MCP_OPS_TOKEN={pysecrets.token_hex(32)}\n")
+            os.chmod(self.secrets_file, 0o600)
+            self.load()
+            log("已补充受控运维组件共享凭据")
         ensure_traversable(self.root)
         log("本机角色: " + (", ".join(k for k, v in self.roles.items() if v) or "无"))
 
@@ -615,7 +682,16 @@ class Runtime:
         login_check = e['HONLADER_LOGIN_BASE_URI'].rstrip('/') + '/healthy'
         print(f"Login V2 {e['HONLADER_LOGIN_BASE_URI']}: "
               f"{'OK' if http_ok(login_check) else 'DOWN'}")
+        if self.roles.get("ops"):
+            print(f"受控运维组件 {e['HONLADER_OPS_HOST']}:{e['HONLADER_OPS_PORT']}: "
+                  f"{'OK' if tcp_ok(e['HONLADER_OPS_HOST'], int(e['HONLADER_OPS_PORT'])) else 'DOWN'}")
+        if self.roles.get("mcp"):
+            print(f"远程 MCP {e['HONLADER_MCP_HOST']}:{e['HONLADER_MCP_PORT']}: "
+                  f"{'OK' if tcp_ok(e['HONLADER_MCP_HOST'], int(e['HONLADER_MCP_PORT'])) else 'DOWN'}")
+            print(f"MCP 公开地址: {e.get('CONSOLE_MCP_PUBLIC_URL', '')}")
         ext = e['HONLADER_EXTERNAL_PORT']
+        if not self.roles["zitadel"] and not self.roles["console_bff"]:
+            return
         for d in (e['HONLADER_DOMAIN'], *e.get('HONLADER_EXTRA_DOMAINS', '').split()):
             print(f"Discovery ({d}): {'OK' if http_ok(f'http://{d}:{ext}/.well-known/openid-configuration') else 'DOWN'}")
 
@@ -792,7 +868,7 @@ def supervisor(rt: Runtime) -> None:
     rt.load()
     roles = rt.roles
     e = rt.env
-    active = [name for name in ("postgres", "redis", "zitadel", "login", "console-bff")
+    active = [name for name in ("postgres", "redis", "zitadel", "login", "console-bff", "ops", "mcp")
               if roles.get(name.replace("-", "_"), False)]
     log("本机启动: " + ", ".join(active))
 
@@ -851,12 +927,54 @@ def supervisor(rt: Runtime) -> None:
             run(["go", "build", "-v", "-o", "bin/console-bff", "./cmd/server"], cwd=root)
         return [str(binary)]
 
+    def ops_cmd() -> list[str]:
+        return [sys.executable, str(REPO / "honlader_ops.py"), str(rt.root)]
+
+    def ops_env() -> dict[str, str]:
+        return {
+            "HONLADER_OPS_TOKEN": e.get("CONSOLE_MCP_OPS_TOKEN", ""),
+            "HONLADER_OPS_HOST": e["HONLADER_OPS_HOST"],
+            "HONLADER_OPS_PORT": e["HONLADER_OPS_PORT"],
+            "PATH": os.environ.get("PATH", ""),
+        }
+
+    def mcp_cmd() -> list[str]:
+        root = Path(e["HONLADER_MCP_ROOT"])
+        binary = root / "bin" / "honlader-mcp"
+        if not binary.is_file():
+            run(["go", "build", "-v", "-o", "bin/honlader-mcp", "./cmd/server"], cwd=root)
+        return [str(binary)]
+
+    def mcp_env() -> dict[str, str]:
+        # 独立白名单：绝不继承数据库密码、ZITADEL 主密钥、PAT 或运维组件凭据
+        whitelist = {
+            "HONLADER_MCP_MODE": "http",
+            "HONLADER_BFF_URL": e["HONLADER_CONSOLE_BFF_URL"],
+            "HONLADER_MCP_LISTEN": f"{e['HONLADER_MCP_HOST']}:{e['HONLADER_MCP_PORT']}",
+            "HONLADER_MCP_PUBLIC_URL": e.get("CONSOLE_MCP_PUBLIC_URL", ""),
+            "HONLADER_MCP_ALLOWED_ORIGINS": e.get("CONSOLE_MCP_ALLOWED_ORIGINS", ""),
+            "HONLADER_ISSUER": e.get("HONLADER_MCP_AUTHORIZATION_ISSUER") or e["HONLADER_ZITADEL_EXTERNAL_URL"],
+            "PATH": os.environ.get("PATH", ""),
+        }
+        for key in ("HONLADER_MCP_SERVICE_CLIENT_ID", "HONLADER_MCP_SERVICE_CLIENT_SECRET"):
+            if rt.secrets.get(key):
+                whitelist[key] = rt.secrets[key]
+        return whitelist
+
+    def create_with_env(name: str, cmd: list[str], cwd: Path, env: dict[str, str]) -> Service:
+        svc = Service(name, cmd, cwd, env,
+                      rt.logs / f"{name}.log", rt.run_dir / f"{name}.pid", lock)
+        services[name] = svc
+        return svc
+
     builders = {
         "postgres": lambda: create("postgres", pg_cmd(), rt.root),
         "redis": lambda: create("redis", redis_cmd(), rt.root),
         "zitadel": lambda: create("zitadel", zitadel_cmd(), rt.root),
         "login": lambda: create("login", login_cmd(), rt.login_dir),
         "console-bff": lambda: create("console-bff", bff_cmd(), Path(e["CONSOLE_BFF_ROOT"])),
+        "ops": lambda: create_with_env("ops", ops_cmd(), rt.root, ops_env()),
+        "mcp": lambda: create_with_env("mcp", mcp_cmd(), Path(e["HONLADER_MCP_ROOT"]), mcp_env()),
     }
 
     def shutdown() -> None:
@@ -887,6 +1005,14 @@ def supervisor(rt: Runtime) -> None:
     for pid_file in rt.run_dir.glob("*.pid"):
         pid_file.unlink(missing_ok=True)
     (rt.run_dir / "launcher.pid").write_text(str(os.getpid()), encoding="utf-8")
+
+    if roles["ops"]:
+        if not e.get("CONSOLE_MCP_OPS_TOKEN"):
+            raise RuntimeError("roles.ops 开启时 secrets.env 必须包含 CONSOLE_MCP_OPS_TOKEN")
+        log(f"启动受控运维组件 {e['HONLADER_OPS_HOST']}:{e['HONLADER_OPS_PORT']}")
+        builders["ops"]().start()
+        wait_until("受控运维组件", lambda: tcp_ok(
+            e["HONLADER_OPS_HOST"], int(e["HONLADER_OPS_PORT"])), 15, abort=restart_event)
 
     def wait_remote_pg() -> None:
         if not roles["postgres"]:
@@ -965,6 +1091,12 @@ def supervisor(rt: Runtime) -> None:
             builders["console-bff"]().start()
             wait_until("Console BFF", lambda: http_ok(
                 f"http://{e['HONLADER_LOCAL_BIND']}:{e['HONLADER_EXTERNAL_PORT']}/api/v1/health"), 60, abort=restart_event)
+
+        if roles["mcp"]:
+            log(f"启动远程 MCP {e['HONLADER_MCP_HOST']}:{e['HONLADER_MCP_PORT']}")
+            builders["mcp"]().start()
+            wait_until("远程 MCP", lambda: tcp_ok(
+                e["HONLADER_MCP_HOST"], int(e["HONLADER_MCP_PORT"])), 30, abort=restart_event)
 
         log(f"HonLader 本机服务就绪: {', '.join(active)}")
         log(f"数据目录: {rt.root}")
