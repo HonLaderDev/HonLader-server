@@ -135,6 +135,8 @@ class ProxyConfigTests(unittest.TestCase):
         self.assertEqual(self.rt.env["ZITADEL_DEFAULTINSTANCE_LABELPOLICY_PRIMARYCOLOR"], "#112233")
         self.assertEqual(self.rt.env["ZITADEL_DEFAULTINSTANCE_LABELPOLICY_DISABLEWATERMARK"], "true")
         self.assertEqual(self.rt.admin_login_name(), "admin@honlader.localhost")
+        self.assertEqual(self.rt.env["ZITADEL_FIRSTINSTANCE_ORG_HUMAN_PASSWORD"],
+                         self.rt.env["ZITADEL_LOCAL_ADMIN_PASSWORD"])
 
     def test_cross_site_cookie_samesite_none_requires_secure(self):
         self.rt.config_file.write_text(
