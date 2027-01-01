@@ -4,7 +4,20 @@
   <img src="image.jpg" alt="HonLader" width="240" />
 </p>
 
-HonLader 本地/分布式运行器：一个 Python 文件管理 PostgreSQL、Redis、ZITADEL、Login V2、Console BFF 的初始化、启动、日志汇总与守护。不依赖 systemd、Docker 或 process-compose；可直接运行，也可由 [orckit](https://github.com/dominicbartl/orckit) 等进程管理器托管。
+HonLader 本地/分布式运行器：一个 Python 文件管理 PostgreSQL、Redis、ZITADEL、HonLader-login、Console BFF 的初始化、启动、日志汇总与守护。不依赖 systemd、Docker 或 process-compose；可直接运行，也可由 [orckit](https://github.com/dominicbartl/orckit) 等进程管理器托管。
+
+## 登录 UI
+
+启用本机 login 角色时，只加载 [HonLader-login](https://github.com/HonLaderDev/HonLader-login) 的独立 Node 发布版。在 HonLader-server 目录执行以下准备工作，已有源码时跳过 clone。
+
+```bash
+git clone https://github.com/HonLaderDev/HonLader-login.git ../HonLader-login
+(cd ../HonLader-login && npm ci && npm run build)
+```
+
+启动器读取 `paths.login_dist` 下的 `current`。相对路径从 HonLader-server 的父目录解析。旧配置中的归档字段可删除，旧数据目录的解压文件不再使用。升级时先确认构建成功，再重启进程。缺少发布标记、构建 ID 或服务端入口会中止启动，不能回退到旧包。
+
+公开地址 `endpoints.login_base_uri` 应包含 `/ui/v2/login/`，该前缀是登录协议页面路径。远端部署将这一前缀的全部请求交给 HonLader-login，并设置正确的身份 API 地址。仅承担 login 的机器可以关闭其他角色，无需设置数据库端点。只提供 Login Client 凭据、独立的会话签名材料和必要的运行配置。
 
 ## 快速开始
 
@@ -26,13 +39,12 @@ python3 honlader_server.py <数据目录> --bootstrap-only
 <数据目录>/
 ├── config.yaml       # 统一非敏感配置（中文注释）
 ├── secrets.env       # 敏感配置（chmod 600，禁止提交 Git）
-├── data/
-│   ├── pg/           # PostgreSQL PGDATA（仅本机运行 PostgreSQL 时使用）
-│   ├── redis/        # Redis 数据
-│   ├── run/          # pid、unix socket、launcher.argv、restart.flag
-│   ├── logs/         # 各服务日志
-│   └── *.pat / system-user-1.pem / system-user-1.pub
-└── login/            # Login V2 解压目录（仅本机运行 Login V2 时使用）
+└── data/
+    ├── pg/           # PostgreSQL PGDATA（仅本机运行 PostgreSQL 时使用）
+    ├── redis/        # Redis 数据
+    ├── run/          # pid、unix socket、launcher.argv、restart.flag
+    ├── logs/         # 各服务日志
+    └── *.pat / system-user-1.pem / system-user-1.pub
 ```
 
 ## 配置
@@ -75,7 +87,7 @@ network:
 paths:
   console_bff_root:           # 留空默认 ../HonLader-console-bff
   console_web_dist:           # 留空默认 ../HonLader-console-web/dist
-  login_archive:              # 留空默认 <数据目录>/zitadel-login.tar.gz
+  login_dist:                 # 默认 ../HonLader-login/dist，包含 current 发布版
 
 postgres:
   database: zitadel
@@ -83,7 +95,7 @@ postgres:
   user: zitadel
 ```
 
-`secrets.env` 存放 `ZITADEL_MASTERKEY`、`ZITADEL_SESSION_COOKIE_SECRET`、数据库密码、初始管理员密码、Console BFF 机密，以及跨设备运行 Login V2 时所需的 `ZITADEL_LOGIN_CLIENT_PAT`。多机部署时各设备使用同一份 `config.yaml` 与 `secrets.env`，只调整 `roles` 与 `endpoints`。
+`secrets.env` 存放 `ZITADEL_MASTERKEY`、`ZITADEL_SESSION_COOKIE_SECRET`、数据库密码、初始管理员密码、Console BFF 机密，以及跨设备运行 HonLader-login 时所需的 `ZITADEL_LOGIN_CLIENT_PAT`。多机部署时按角色分别配置，只向各节点提供所需的机密。
 
 ## 拆分部署
 
@@ -142,6 +154,6 @@ Android/Termux 等内核可能不支持 SysVIPC。启动器会先探测 `shmget`
 
 - Python 3.10+（仅标准库）
 - PostgreSQL（`initdb` / `postgres` / `psql`）、Redis（`redis-server` / `redis-cli`）
-- ZITADEL、Node.js（Login V2）
+- ZITADEL、Node.js（HonLader-login）
 - Console BFF 二进制与前端发布目录（由 `HonLader-console-bff` / `HonLader-console-web` 提供；前端原子发布见 `HonLader-console-web/scripts/release.sh`）
 - `openssl`、`curl`、`gcc`（仅在需要构建 SysVIPC 兼容库时）

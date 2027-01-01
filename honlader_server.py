@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """HonLader-server 统一启动器 / Unified launcher for HonLader-server.
 
-一个 Python 文件管理全部服务：PostgreSQL、Redis、ZITADEL、Login V2、Console BFF。
+一个 Python 文件管理全部服务：PostgreSQL、Redis、ZITADEL、HonLader-login、Console BFF。
 自动初始化数据目录、按需构建 SysVIPC 兼容库、统一输出带服务名前缀的日志、守护进程。
 
 Usage / 用法:
@@ -19,7 +19,6 @@ Usage / 用法:
     data/redis/      Redis 数据
     data/run/        pid 与 unix socket
     data/logs/       各服务日志
-    login/           Login V2 解压目录
 """
 
 from __future__ import annotations
@@ -38,7 +37,6 @@ import socket
 import stat
 import subprocess
 import sys
-import tarfile
 import threading
 import time
 import urllib.error
@@ -79,7 +77,7 @@ CONFIG_KEYS = {
     "network.mcp_port": "HONLADER_MCP_PORT",
     "paths.console_bff_root": "CONSOLE_BFF_ROOT",
     "paths.console_web_dist": "CONSOLE_WEB_DIST",
-    "paths.login_archive": "ZITADEL_LOGIN_ARCHIVE",
+    "paths.login_dist": "HONLADER_LOGIN_DIST",
     "paths.mcp_root": "HONLADER_MCP_ROOT",
     "mcp.public_url": "CONSOLE_MCP_PUBLIC_URL",
     "mcp.guide_bff_url": "CONSOLE_MCP_GUIDE_BFF_URL",
@@ -108,7 +106,7 @@ roles:
   postgres: true            # 本机 PostgreSQL
   redis: true               # 本机 Redis
   zitadel: true             # 本机 ZITADEL
-  login: true               # 本机 Login V2
+  login: true               # 本机 HonLader-login
   console_bff: true         # 本机 Console BFF
   ops: false                # 本机受控运维组件（仅回环地址，供 MCP 运维工具调度）
   mcp: false                # 本机托管远程 MCP 进程（仅 MCP 节点可单独开启）
@@ -121,7 +119,7 @@ endpoints:
   redis_port:               # 远端 Redis 端口，留空同 network.redis_port
   zitadel_api_url:          # ZITADEL 内网 API，例 http://10.0.0.1:8081
   zitadel_external_url:     # ZITADEL 对外 issuer，例 http://10.0.0.1:8080
-  login_base_uri:           # Login V2 基地址，例 http://10.0.0.3:3000/ui/v2/login/
+  login_base_uri:           # HonLader-login 基地址，例 http://10.0.0.3:3000/ui/v2/login/
   console_bff_url:          # Console BFF 对外地址，例 http://10.0.0.4:8080
 
 # 网络与端口：同机启动多个实例时，每个实例必须使用不同端口
@@ -129,7 +127,7 @@ network:
   domain: localhost              # 主域名（ZITADEL ExternalDomain / OIDC issuer）
   external_port: 8080           # Console BFF 对外入口端口（OIDC issuer 端口）
   zitadel_port: 8081            # ZITADEL 内部端口，仅本机访问
-  login_port: 3000              # Login V2 登录页端口
+  login_port: 3000              # HonLader-login 登录页端口
   postgres_port: 5432           # 本实例 PostgreSQL 端口
   redis_port: 6379              # 本实例 Redis 端口
   extra_domains: [127.0.0.1]    # 额外绑定域名，启动时通过 System API 自动注册，可写多个
@@ -142,7 +140,7 @@ network:
 paths:
   console_bff_root:             # Console BFF 源码目录，默认 ../HonLader-console-bff
   console_web_dist:             # 前端原子发布目录，默认 ../HonLader-console-web/dist
-  login_archive:                # 官方 Login V2 压缩包，默认 <数据目录>/zitadel-login.tar.gz
+  login_dist:                   # 默认 ../HonLader-login/dist，使用 current 发布版
   mcp_root:                     # 远程 MCP 源码目录，默认 ../HonLader-mcp
 
 # 远程 MCP：仅 roles.mcp: true 时生效，公开地址必须是 HTTPS 且以 /mcp 结尾
@@ -169,7 +167,7 @@ SECRETS_TEMPLATE = """# ========================================================
 # ZITADEL 主密钥：加密实例密钥，至少 32 字符
 ZITADEL_MASTERKEY={masterkey}
 
-# Login V2 会话 Cookie 签名密钥：至少 32 字符
+# HonLader-login 会话 Cookie 签名密钥：至少 32 字符
 ZITADEL_SESSION_COOKIE_SECRET={cookie_secret}
 
 # 本实例 PostgreSQL 密码（仅本机）
@@ -179,7 +177,7 @@ ZITADEL_DATABASE_POSTGRES_USER_PASSWORD=zitadel
 # 初始 Console 管理员密码（zitadel-admin@zitadel.<domain>）
 ZITADEL_LOCAL_ADMIN_PASSWORD=Admin123!Local
 
-# Login V2 跨设备运行时可填入 ZITADEL 生成的 login-client.pat（留空则读取本机 data/login-client.pat）
+# HonLader-login 跨设备运行时可填入 ZITADEL 生成的 login-client.pat（留空则读取本机 data/login-client.pat）
 ZITADEL_LOGIN_CLIENT_PAT=
 
 # Console BFF 服务端机密（由 setup-zitadel.sh 写入，禁止下发浏览器）
@@ -367,7 +365,7 @@ class Runtime:
         self.logs = self.data / "logs"
         self.pgdata = self.data / "pg"
         self.redis_data = self.data / "redis"
-        self.login_dir = self.root / "login"
+        self.login_dist = REPO.parent / "HonLader-login" / "dist"
         self.cfg: dict[str, str] = {}
         self.roles: dict[str, bool] = {}
         self.secrets: dict[str, str] = {}
@@ -381,6 +379,7 @@ class Runtime:
         self.cfg = parse_config(self.config_file)
         self.secrets = parse_secrets(self.secrets_file) if self.secrets_file.is_file() else {}
         cfg = self.cfg
+        self.login_dist = self._resolve_path(cfg.get("HONLADER_LOGIN_DIST"), REPO.parent / "HonLader-login" / "dist")
         self.roles = {name: cfg.get(f"HONLADER_ROLE_{name.upper()}", "true").lower() == "true"
                       for name in ("postgres", "redis", "zitadel", "login", "console_bff")}
         self.roles["ops"] = cfg.get("HONLADER_ROLE_OPS", "false").lower() == "true"
@@ -404,11 +403,16 @@ class Runtime:
             f"http://{bind}:{zitadel_port}" if self.roles["zitadel"] else "")
         zitadel_ext = cfg.get("HONLADER_ZITADEL_EXTERNAL_URL") or f"http://{domain}:{ext_port}"
         login_base = cfg.get("HONLADER_LOGIN_BASE_URI") or f"http://{domain}:{login_port}/ui/v2/login/"
+        login_base = login_base.rstrip("/") + "/"
         bff_url = cfg.get("HONLADER_CONSOLE_BFF_URL") or zitadel_ext
 
         mcp_only = self.roles["mcp"] and not any(
             self.roles[k] for k in ("postgres", "redis", "zitadel", "login", "console_bff"))
-        if mcp_only:
+        login_only = self.roles["login"] and not any(
+            self.roles[k] for k in ("postgres", "redis", "zitadel", "console_bff", "mcp", "ops"))
+        if login_only:
+            required = {"endpoints.zitadel_api_url": zitadel_api}
+        elif mcp_only:
             required = {
                 "endpoints.zitadel_external_url": zitadel_ext,
                 "endpoints.console_bff_url": cfg.get("HONLADER_CONSOLE_BFF_URL", ""),
@@ -474,10 +478,6 @@ class Runtime:
             "ZITADEL_SAML_DEFAULTLOGINURLV2": f"{login_base}login?samlRequest=",
             "ZITADEL_SYSTEMAPIUSERS": json.dumps(
                 {"system-user-1": {"Path": str(self.data / "system-user-1.pub")}}),
-            "PORT": login_port,
-            "HOSTNAME": "0.0.0.0",
-            "ZITADEL_SERVICE_USER_TOKEN_FILE": str(self.data / "login-client.pat"),
-            "NODE_PATH": f"{self.login_dir / '.next' / 'node_modules'}:{self.login_dir / 'apps' / 'login' / 'node_modules'}",
             "CONSOLE_LISTEN_ADDR": f":{ext_port}",
             "CONSOLE_ZITADEL_UPSTREAM": zitadel_api,
             "CONSOLE_CANONICAL_HOST": f"{domain}:{ext_port}",
@@ -546,7 +546,7 @@ class Runtime:
         self._psql(database, sql, check=True)
 
     def bootstrap(self) -> None:
-        for d in (self.data, self.run_dir, self.logs, self.redis_data, self.login_dir):
+        for d in (self.data, self.run_dir, self.logs, self.redis_data):
             d.mkdir(parents=True, exist_ok=True)
         if not self.config_file.is_file():
             self.config_file.write_text(CONFIG_TEMPLATE, encoding="utf-8")
@@ -598,20 +598,47 @@ class Runtime:
             if not pub.is_file():
                 run(["openssl", "rsa", "-in", str(pem), "-pubout", "-out", str(pub)])
 
-        # 仅本机运行 Login V2 时才解压前端资源
-        if self.roles["login"] and not (self.login_dir / "server.mjs").is_file():
-            archive = self.env.get("ZITADEL_LOGIN_ARCHIVE") or str(self.root / "zitadel-login.tar.gz")
-            if not Path(archive).is_file():
-                raise RuntimeError(f"缺少 Login V2 压缩包：{archive}；请下载后放入数据目录或在 config.yaml 指定")
-            with tarfile.open(archive) as tf:
-                try:
-                    tf.extractall(self.login_dir, filter="tar")
-                except TypeError:  # Python < 3.12
-                    tf.extractall(self.login_dir)
-            shutil.copy2(self.login_dir / "apps" / "login" / "next-server.js",
-                         self.login_dir / "next-server.js")
-            (self.login_dir / ".next").symlink_to("apps/login/.next")
-            log(f"已解压 Login V2 到 {self.login_dir}")
+    def login_release(self) -> Path:
+        """Resolve a single, complete HonLader-login release before starting the stack."""
+        release = (self.login_dist / "current").resolve()
+        marker = release / "honlader-login.json"
+        try:
+            meta = json.loads(marker.read_text(encoding="utf-8"))
+            valid = (isinstance(meta, dict) and meta.get("name") == "honlader-login"
+                     and meta.get("basePath") == "/ui/v2/login"
+                     and (release / "server.js").is_file()
+                     and (release / ".next/static").is_dir()
+                     and (release / ".next/server").is_dir()
+                     and (release / "node_modules/next/package.json").is_file()
+                     and bool(meta.get("buildId"))
+                     and (release / ".next/BUILD_ID").read_text().strip() == meta.get("buildId"))
+        except (OSError, ValueError):
+            valid = False
+        if not valid:
+            raise RuntimeError(
+                f"缺少完整的 HonLader-login 发布版 {self.login_dist}/current，"
+                "请在 HonLader-login 执行 npm ci && npm run build，或检查 paths.login_dist")
+        return release
+
+    def login_env(self) -> dict[str, str]:
+        """Only pass the Login Client identity and the login service configuration."""
+        e = self.env
+        result = {
+            "PATH": os.environ.get("PATH", ""),
+            "NODE_ENV": "production",
+            "PORT": e["HONLADER_LOGIN_PORT"],
+            "HOSTNAME": "0.0.0.0",
+            "ZITADEL_API_URL": e["HONLADER_ZITADEL_API_URL"].rstrip("/"),
+            "ZITADEL_SESSION_COOKIE_SECRET": e.get("ZITADEL_SESSION_COOKIE_SECRET", ""),
+        }
+        if not all(len(v.strip()) >= 32 for v in result["ZITADEL_SESSION_COOKIE_SECRET"].split(",")):
+            raise RuntimeError("ZITADEL_SESSION_COOKIE_SECRET 每项至少 32 字符，请检查 secrets.env")
+        token = self.secrets.get("ZITADEL_LOGIN_CLIENT_PAT")
+        if token:
+            result["ZITADEL_SERVICE_USER_TOKEN"] = token
+        else:
+            result["ZITADEL_SERVICE_USER_TOKEN_FILE"] = str(self.data / "login-client.pat")
+        return result
 
     def system_jwt(self, domain: str = "", ttl: int = 300) -> str:
         key = self.data / "system-user-1.pem"
@@ -686,8 +713,8 @@ class Runtime:
               f"{'OK' if http_ok(e['HONLADER_ZITADEL_API_URL'] + '/debug/ready') else 'DOWN'}")
         print(f"Console BFF {e['HONLADER_CONSOLE_BFF_URL']}: "
               f"{'OK' if http_ok(e['HONLADER_CONSOLE_BFF_URL'] + '/api/v1/health') else 'DOWN'}")
-        login_check = e['HONLADER_LOGIN_BASE_URI'].rstrip('/') + '/healthy'
-        print(f"Login V2 {e['HONLADER_LOGIN_BASE_URI']}: "
+        login_check = e['HONLADER_LOGIN_BASE_URI'].rstrip('/') + '/ready'
+        print(f"HonLader-login {e['HONLADER_LOGIN_BASE_URI']}: "
               f"{'OK' if http_ok(login_check) else 'DOWN'}")
         if self.roles.get("ops"):
             print(f"受控运维组件 {e['HONLADER_OPS_HOST']}:{e['HONLADER_OPS_PORT']}: "
@@ -875,6 +902,9 @@ def supervisor(rt: Runtime) -> None:
     rt.load()
     roles = rt.roles
     e = rt.env
+    login_release = rt.login_release() if roles["login"] else None
+    if login_release is not None:
+        rt.login_env()  # Fail before launching any dependencies.
     active = [name for name in ("postgres", "redis", "zitadel", "login", "console-bff", "ops", "mcp")
               if roles.get(name.replace("-", "_"), False)]
     log("本机启动: " + ", ".join(active))
@@ -896,6 +926,8 @@ def supervisor(rt: Runtime) -> None:
     services: dict[str, Service] = {}
     stop_event = threading.Event()
     restart_event = threading.Event()
+    rt.run_dir.mkdir(parents=True, exist_ok=True)
+    rt.logs.mkdir(parents=True, exist_ok=True)
     launcher_argv = [str(Path(__file__).resolve()), *sys.argv[1:]]
     (rt.run_dir / "launcher.argv").write_text(
         json.dumps(launcher_argv, ensure_ascii=False), encoding="utf-8")
@@ -924,8 +956,15 @@ def supervisor(rt: Runtime) -> None:
         return ["zitadel", "start-from-init", "--masterkeyFromEnv",
                 "--tlsMode", "disabled", "--init-projections"]
 
-    def login_cmd() -> list[str]:
-        return ["node", "server.mjs"]
+    def login_service() -> Service:
+        assert login_release is not None
+        env = rt.login_env()
+        token_file = env.pop("ZITADEL_SERVICE_USER_TOKEN_FILE", None)
+        if token_file:
+            env["ZITADEL_SERVICE_USER_TOKEN"] = Path(token_file).read_text(encoding="utf-8").strip()
+        if not env.get("ZITADEL_SERVICE_USER_TOKEN"):
+            raise RuntimeError("Login Client 凭据为空")
+        return create_with_env("login", ["node", "server.js"], login_release, env)
 
     def bff_cmd() -> list[str]:
         root = Path(e["CONSOLE_BFF_ROOT"])
@@ -978,7 +1017,7 @@ def supervisor(rt: Runtime) -> None:
         "postgres": lambda: create("postgres", pg_cmd(), rt.root),
         "redis": lambda: create("redis", redis_cmd(), rt.root),
         "zitadel": lambda: create("zitadel", zitadel_cmd(), rt.root),
-        "login": lambda: create("login", login_cmd(), rt.login_dir),
+        "login": login_service,
         "console-bff": lambda: create("console-bff", bff_cmd(), Path(e["CONSOLE_BFF_ROOT"])),
         "ops": lambda: create_with_env("ops", ops_cmd(), rt.root, ops_env()),
         "mcp": lambda: create_with_env("mcp", mcp_cmd(), Path(e["HONLADER_MCP_ROOT"]), mcp_env()),
@@ -1004,8 +1043,6 @@ def supervisor(rt: Runtime) -> None:
     signal.signal(signal.SIGTERM, on_signal)
     signal.signal(signal.SIGINT, on_signal)
     signal.signal(signal.SIGHUP, lambda *_: restart_event.set())
-    rt.run_dir.mkdir(parents=True, exist_ok=True)
-    rt.logs.mkdir(parents=True, exist_ok=True)
     if roles["postgres"]:
         ensure_traversable(rt.root)
         chown_postgres(rt.run_dir)
@@ -1022,12 +1059,12 @@ def supervisor(rt: Runtime) -> None:
             e["HONLADER_OPS_HOST"], int(e["HONLADER_OPS_PORT"])), 15, abort=restart_event)
 
     def wait_remote_pg() -> None:
-        if not roles["postgres"]:
+        if not roles["postgres"] and e["HONLADER_PG_HOST"]:
             wait_until(f"远端 PostgreSQL {e['HONLADER_PG_HOST']}:{e['HONLADER_PG_PORT']}",
                        lambda: tcp_ok(e["HONLADER_PG_HOST"], int(e["HONLADER_PG_PORT"])), 60, abort=restart_event)
 
     def wait_remote_redis() -> None:
-        if not roles["redis"]:
+        if not roles["redis"] and e["HONLADER_REDIS_HOST"]:
             wait_until(f"远端 Redis {e['HONLADER_REDIS_HOST']}:{e['HONLADER_REDIS_PORT']}",
                        lambda: tcp_ok(e["HONLADER_REDIS_HOST"], int(e["HONLADER_REDIS_PORT"])), 60, abort=restart_event)
 
@@ -1076,16 +1113,12 @@ def supervisor(rt: Runtime) -> None:
             wait_remote_zitadel()
 
         if roles["login"]:
-            token_file = Path(e["ZITADEL_SERVICE_USER_TOKEN_FILE"])
-            if rt.secrets.get("ZITADEL_LOGIN_CLIENT_PAT"):
-                e["ZITADEL_SERVICE_USER_TOKEN"] = rt.secrets["ZITADEL_LOGIN_CLIENT_PAT"]
-            else:
-                wait_until("Login V2 token", token_file.is_file, 120, abort=restart_event)
-                e["ZITADEL_SERVICE_USER_TOKEN"] = token_file.read_text(encoding="utf-8").strip()
-            log(f"启动 Login V2 0.0.0.0:{e['HONLADER_LOGIN_PORT']}")
+            if not rt.secrets.get("ZITADEL_LOGIN_CLIENT_PAT"):
+                wait_until("Login Client", (rt.data / "login-client.pat").is_file, 120, abort=restart_event)
+            log(f"启动 HonLader-login 0.0.0.0:{e['HONLADER_LOGIN_PORT']} ({login_release})")
             builders["login"]().start()
-            wait_until("Login V2", lambda: http_ok(
-                f"http://{e['HONLADER_LOCAL_BIND']}:{e['HONLADER_LOGIN_PORT']}/ui/v2/login/healthy"), 60, abort=restart_event)
+            wait_until("HonLader-login", lambda: http_ok(
+                f"http://{e['HONLADER_LOCAL_BIND']}:{e['HONLADER_LOGIN_PORT']}/ui/v2/login/ready"), 60, abort=restart_event)
 
         if roles["console_bff"]:
             wait_remote_pg()
@@ -1108,7 +1141,8 @@ def supervisor(rt: Runtime) -> None:
         log(f"HonLader 本机服务就绪: {', '.join(active)}")
         log(f"数据目录: {rt.root}")
         try:
-            rt.bind_domains()
+            if roles["zitadel"]:
+                rt.bind_domains()
         except Exception as exc:
             log(f"域名自动绑定失败（不影响主域名）: {exc}")
 
@@ -1136,7 +1170,7 @@ def supervisor(rt: Runtime) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description="HonLader-server 统一启动器 / Unified launcher")
     parser.add_argument("data_dir", type=Path, nargs="?",
-                        help="数据目录（包含 config.yaml、secrets.env、data/、login/；--restart/--stop/--status 可省略）")
+                        help="数据目录（包含 config.yaml、secrets.env、data/；--restart/--stop/--status 可省略）")
     parser.add_argument("--bootstrap-only", action="store_true", help="仅初始化数据目录，不启动服务")
     parser.add_argument("--status", action="store_true", help="查看各服务健康状态")
     parser.add_argument("--reset-admin-password", action="store_true", help="重置 Console 管理员密码")
