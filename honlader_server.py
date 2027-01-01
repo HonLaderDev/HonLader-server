@@ -8,7 +8,6 @@ Usage / 用法:
     python3 honlader_server.py <数据目录>                 # 初始化（如需要）并启动全栈
     python3 honlader_server.py <数据目录> --bootstrap-only # 仅初始化
     python3 honlader_server.py <数据目录> --status         # 查看健康状态
-    python3 honlader_server.py <数据目录> --add-domain D   # 追加 ZITADEL 自定义域名
     python3 honlader_server.py <数据目录> --reset-admin-password
 
 数据目录内容 / Data directory layout:
@@ -750,7 +749,6 @@ def main() -> None:
     parser.add_argument("data_dir", type=Path, help="数据目录（包含 config.yaml、secrets.env、data/、login/）")
     parser.add_argument("--bootstrap-only", action="store_true", help="仅初始化数据目录，不启动服务")
     parser.add_argument("--status", action="store_true", help="查看各服务健康状态")
-    parser.add_argument("--add-domain", metavar="DOMAIN", help="通过 System API 追加自定义域名")
     parser.add_argument("--reset-admin-password", action="store_true", help="重置 Console 管理员密码")
     args = parser.parse_args()
 
@@ -764,8 +762,6 @@ def main() -> None:
     rt.load()
     if args.status:
         rt.status()
-    elif args.add_domain:
-        rt.add_domain(args.add_domain)
     elif args.reset_admin_password:
         rt.reset_admin_password()
     else:
