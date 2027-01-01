@@ -33,6 +33,14 @@ class ProxyConfigTests(unittest.TestCase):
         self.assertIn("reverse_proxy 127.0.0.1:8082", text)
         self.assertNotIn("@mcp", text)
 
+    def test_http_mode_mcp_goes_through_proxy(self):
+        self._load("  console_bff_port: 8082\nroles:\n  mcp: true\n")
+        self.assertEqual(self.rt.env["CONSOLE_MCP_PUBLIC_URL"], "http://localhost:8080/mcp")
+        self.assertEqual(self.rt.env["CONSOLE_MCP_REMOTE_ENABLED"], "true")
+        text = write_caddyfile(self.rt).read_text(encoding="utf-8")
+        self.assertIn("@mcp path /mcp", text)
+        self.assertIn("reverse_proxy 127.0.0.1:9092", text)
+
     def test_https_local_and_mcp(self):
         self._load("  external_scheme: https\n  external_port: 8443\n  console_bff_port: 8082\n"
                    "roles:\n  mcp: true\n"

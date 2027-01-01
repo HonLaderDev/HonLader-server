@@ -122,7 +122,7 @@ postgres:
 | 路径 | 上游 | 说明 |
 | --- | --- | --- |
 | `/ui/v2/login*` | HonLader-login | 保留 `/ui/v2/login` 前缀 |
-| `/mcp` | 远程 MCP | 仅在启用 HTTPS 公开地址时注册 |
+| `/mcp` | 远程 MCP | 仅在启用 `roles.mcp` 时注册 |
 | 其余路径 | Console BFF | 由 BFF 继续反代 ZITADEL 协议与管理 API |
 
 受控运维组件 `127.0.0.1:9091` 不挂到公网入口，只由 BFF 调度。Caddy 按 `paths.caddy_binary` → 系统 `PATH` → 官方静态二进制自动下载的顺序定位；本地证书与配置写入 `data/caddy-home`，不污染系统目录。

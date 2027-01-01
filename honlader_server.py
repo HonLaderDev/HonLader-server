@@ -154,7 +154,7 @@ paths:
   mcp_root:                     # 远程 MCP 源码目录，默认 ../HonLader-mcp
   caddy_binary:                 # Caddy 可执行文件路径，默认 <数据目录>/bin/caddy（缺失时自动下载）
 
-# 远程 MCP：仅 roles.mcp: true 时生效，公开地址必须是 HTTPS 且以 /mcp 结尾
+# 远程 MCP：仅 roles.mcp: true 时生效；留空按 <issuer>/mcp 推导并统一走 Caddy 代理
 mcp:
   public_url:                   # 例 https://mcp.example.com/mcp，同时用于远程 MCP 与使用指南展示地址
   allowed_origins:              # 逗号分隔的浏览器 Origin 白名单
@@ -373,7 +373,7 @@ def write_caddyfile(rt: "Runtime") -> Path:
                         e.get("HONLADER_LOGIN_BASE_URI", ""))
     bff_up = upstream("console_bff", f"{bind}:{bff_port}", e.get("HONLADER_CONSOLE_BFF_URL", ""))
     mcp_up = upstream("mcp", f"{e['HONLADER_MCP_HOST']}:{e['HONLADER_MCP_PORT']}",
-                      e.get("HONLADER_MCP_URL", "")) if e.get("CONSOLE_MCP_PUBLIC_URL", "").startswith("https://") else ""
+                      e.get("HONLADER_MCP_URL", "")) if e.get("CONSOLE_MCP_PUBLIC_URL", "") else ""
     if not bff_up:
         raise RuntimeError("roles.proxy 开启时必须在本机运行 console_bff 或配置 endpoints.console_bff_url")
 
@@ -553,7 +553,7 @@ class Runtime:
             raise RuntimeError(f"以下角色未在本机运行，需在 config.yaml endpoints 中填写: {', '.join(missing)}")
         issuer = zitadel_ext
         mcp_public = cfg.get("CONSOLE_MCP_PUBLIC_URL") or (
-            f"{issuer}/mcp" if self.roles["mcp"] and scheme == "https" else "")
+            f"{issuer}/mcp" if self.roles["mcp"] else "")
         env = os.environ.copy()
         env.update(cfg)
         env.update(self.secrets)
@@ -621,7 +621,7 @@ class Runtime:
             "CONSOLE_MCP_PUBLIC_URL": mcp_public,
             "CONSOLE_MCP_ALLOWED_ORIGINS": cfg.get("CONSOLE_MCP_ALLOWED_ORIGINS") or (
                 issuer if mcp_public else ""),
-            "CONSOLE_MCP_REMOTE_ENABLED": "true" if mcp_public.startswith("https://") else "false",
+            "CONSOLE_MCP_REMOTE_ENABLED": "true" if mcp_public else "false",
         })
         if self.roles["ops"]:
             env["CONSOLE_MCP_OPS_URL"] = f"http://{bind}:{cfg.get('HONLADER_OPS_PORT', '9091')}"
@@ -853,12 +853,9 @@ class Runtime:
             print(f"受控运维组件 {e['HONLADER_OPS_HOST']}:{e['HONLADER_OPS_PORT']}: "
                   f"{'OK' if tcp_ok(e['HONLADER_OPS_HOST'], int(e['HONLADER_OPS_PORT'])) else 'DOWN'}")
         if self.roles.get("mcp"):
-            if e.get("CONSOLE_MCP_PUBLIC_URL", "").startswith("https://"):
-                print(f"远程 MCP 内部 {e['HONLADER_MCP_HOST']}:{e['HONLADER_MCP_PORT']}: "
-                      f"{'OK' if tcp_ok(e['HONLADER_MCP_HOST'], int(e['HONLADER_MCP_PORT'])) else 'DOWN'}")
-                print(f"MCP 公开地址: {e.get('CONSOLE_MCP_PUBLIC_URL', '')}")
-            else:
-                print("远程 MCP: 未启用（需 HTTPS 公开地址）")
+            print(f"远程 MCP 内部 {e['HONLADER_MCP_HOST']}:{e['HONLADER_MCP_PORT']}: "
+                  f"{'OK' if tcp_ok(e['HONLADER_MCP_HOST'], int(e['HONLADER_MCP_PORT'])) else 'DOWN'}")
+            print(f"MCP 公开地址: {e.get('CONSOLE_MCP_PUBLIC_URL', '')}")
         if self.roles.get("proxy"):
             probe = f"{entry}/api/v1/health" if scheme == "http" else f"{entry}/api/v1/health"
             healthy = http_ok(probe, insecure=(scheme == "https"))
@@ -1290,13 +1287,10 @@ def supervisor(rt: Runtime) -> None:
                 headers={"Host": e["HONLADER_CANONICAL_HOST"]}), 60, abort=restart_event)
 
         if roles["mcp"]:
-            if e.get("CONSOLE_MCP_PUBLIC_URL", "").startswith("https://"):
-                log(f"启动远程 MCP {e['HONLADER_MCP_HOST']}:{e['HONLADER_MCP_PORT']}")
-                builders["mcp"]().start()
-                wait_until("远程 MCP", lambda: tcp_ok(
-                    e["HONLADER_MCP_HOST"], int(e["HONLADER_MCP_PORT"])), 30, abort=restart_event)
-            else:
-                log("跳过远程 MCP：需要 HTTPS 公开地址（network.external_scheme: https 或 mcp.public_url）")
+            log(f"启动远程 MCP {e['HONLADER_MCP_HOST']}:{e['HONLADER_MCP_PORT']}")
+            builders["mcp"]().start()
+            wait_until("远程 MCP", lambda: tcp_ok(
+                e["HONLADER_MCP_HOST"], int(e["HONLADER_MCP_PORT"])), 30, abort=restart_event)
 
         if roles["proxy"]:
             scheme = e["HONLADER_EXTERNAL_SCHEME"]
