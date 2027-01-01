@@ -77,13 +77,13 @@ stack:
 
 # 网络与端口：同机启动多个实例时，每个实例必须使用不同端口
 network:
-  domain: 127.0.0.1             # 对外访问域名（ZITADEL issuer / Cookie 主域）
+  domain: 127.0.0.1             # 主域名（ZITADEL ExternalDomain / OIDC issuer）
   external_port: 8080           # Console BFF 对外入口端口（OIDC issuer 端口）
   zitadel_port: 8081            # ZITADEL 内部端口，仅本机访问
   login_port: 3000              # Login V2 登录页端口
   postgres_port: 5432           # 本实例 PostgreSQL 端口
   redis_port: 6379              # 本实例 Redis 端口
-  extra_domains: [localhost]    # 通过 System API 追加的额外域名
+  extra_domains: [localhost]    # 额外绑定域名，启动时通过 System API 自动注册，可写多个
 
 # 路径：留空则自动按启动器所在仓库的兄弟目录推导
 paths:
@@ -492,10 +492,16 @@ class Runtime:
              "-d", body], text=True, capture_output=True, check=True)
         *payload_lines, code = proc.stdout.strip().splitlines()
         payload = "\n".join(payload_lines)
-        if code == "200" or '"code":"already_exists"' in payload:
+        if code == "200" or "already_exists" in payload:
             log(f"域名 {domain} 已生效（实例 {instance_id}）")
         else:
             raise RuntimeError(f"AddCustomDomain 失败 (HTTP {code}): {payload}")
+
+    def bind_domains(self) -> None:
+        """启动时按 config.yaml 绑定主域名与额外域名（幂等）。"""
+        domains = [self.env["HONLADER_DOMAIN"], *self.env.get("HONLADER_EXTRA_DOMAINS", "").split()]
+        for domain in dict.fromkeys(domains):
+            self.add_domain(domain)
 
     def reset_admin_password(self) -> None:
         pat_file = self.data / "admin.pat"
@@ -716,6 +722,10 @@ def supervisor(rt: Runtime) -> None:
             f"http://{rt.env['HONLADER_DOMAIN']}:{rt.env['HONLADER_EXTERNAL_PORT']}/api/v1/health"), 60)
         log(f"HonLader 全栈就绪: http://{rt.env['HONLADER_DOMAIN']}:{rt.env['HONLADER_EXTERNAL_PORT']}/ui/console/")
         log(f"数据目录: {rt.root}")
+        try:
+            rt.bind_domains()
+        except Exception as exc:
+            log(f"域名自动绑定失败（不影响主域名）: {exc}")
 
         restarts: dict[str, int] = {}
         while not stop_event.is_set():
