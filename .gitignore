@@ -1,4 +1,5 @@
 /config/secrets.env
 /data/
 /login/
+/vendor/*.so
 *.log

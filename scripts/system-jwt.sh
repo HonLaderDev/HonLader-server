@@ -4,10 +4,12 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+export HONLADER_ROOT="$ROOT"
 # shellcheck disable=SC1091
-set -a; source "$ROOT/config/defaults.env"; set +a
+source "$ROOT/scripts/common.sh"
+honlader_load_env
 
-KEY="${SYSTEM_USER_KEY:-$ROOT/data/system-user-1.pem}"
+KEY="${SYSTEM_USER_KEY:-$HONLADER_DATA/system-user-1.pem}"
 USER_ID="${SYSTEM_USER_ID:-system-user-1}"
 AUDIENCE="${SYSTEM_JWT_AUDIENCE:-http://${HONLADER_DOMAIN}:${HONLADER_EXTERNAL_PORT}}"
 TTL="${SYSTEM_JWT_TTL:-300}"

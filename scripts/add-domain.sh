@@ -5,17 +5,18 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-DOMAIN="${1:-localhost}"
-
+export HONLADER_ROOT="$ROOT"
 # shellcheck disable=SC1091
-set -a; source "$ROOT/config/defaults.env"; source "$ROOT/config/secrets.env"; set +a
+source "$ROOT/scripts/common.sh"
+honlader_load_env
 
+DOMAIN="${1:-localhost}"
 for cmd in psql curl openssl; do
   command -v "$cmd" >/dev/null || { echo "missing command: $cmd" >&2; exit 1; }
 done
 
 BASE="http://${HONLADER_DOMAIN}:${HONLADER_EXTERNAL_PORT}"
-INSTANCE_ID="$(su postgres -c "psql -d '$ZITADEL_DATABASE_POSTGRES_DATABASE' -tAc 'SELECT id FROM projections.instances LIMIT 1'")"
+INSTANCE_ID="$(honlader_psql -d "$ZITADEL_DATABASE_POSTGRES_DATABASE" -tAc 'SELECT id FROM projections.instances LIMIT 1')"
 [[ -n "$INSTANCE_ID" ]] || { echo "instance not found in projections.instances" >&2; exit 1; }
 
 JWT="$(bash "$ROOT/scripts/system-jwt.sh")"
