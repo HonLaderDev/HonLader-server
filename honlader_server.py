@@ -7,7 +7,7 @@
 Usage / 用法:
     python3 honlader_server.py <数据目录>                 # 初始化（如需要）并启动全栈
     python3 honlader_server.py <数据目录> --bootstrap-only # 仅初始化
-    python3 honlader_server.py <数据目录> --status         # 查看健康状态
+    python3 honlader_server.py [数据目录] --status         # 查看健康状态（可自动探测）
     python3 honlader_server.py <数据目录> --reset-admin-password
     python3 honlader_server.py [数据目录] --restart         # 原地重启运行中的服务（等同重新执行原参数）
     python3 honlader_server.py [数据目录] --stop            # 停止运行中的服务
@@ -737,11 +737,11 @@ def resolve_running(data_dir: Path | None) -> tuple[int, Path]:
         for pid, discovered in discover_launchers():
             if discovered == root:
                 return pid, root
-        raise RuntimeError(f"未发现运行中的 HonLader 服务（数据目录 {root}）；--restart/--stop 只能在服务运行时使用")
+        raise RuntimeError(f"未发现运行中的 HonLader 服务（数据目录 {root}）；请先启动服务或检查数据目录")
 
     candidates = discover_launchers()
     if not candidates:
-        raise RuntimeError("未发现运行中的 HonLader 服务；--restart/--stop 只能在服务运行时使用")
+        raise RuntimeError("未发现运行中的 HonLader 服务；请先启动服务或指定数据目录")
     if len(candidates) > 1:
         detail = ", ".join(f"PID {pid} ({d})" for pid, d in candidates)
         raise RuntimeError(f"检测到多个运行中的 HonLader 实例，请指定数据目录：{detail}")
@@ -997,7 +997,7 @@ def supervisor(rt: Runtime) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description="HonLader-server 统一启动器 / Unified launcher")
     parser.add_argument("data_dir", type=Path, nargs="?",
-                        help="数据目录（包含 config.yaml、secrets.env、data/、login/；--restart/--stop 可省略）")
+                        help="数据目录（包含 config.yaml、secrets.env、data/、login/；--restart/--stop/--status 可省略）")
     parser.add_argument("--bootstrap-only", action="store_true", help="仅初始化数据目录，不启动服务")
     parser.add_argument("--status", action="store_true", help="查看各服务健康状态")
     parser.add_argument("--reset-admin-password", action="store_true", help="重置 Console 管理员密码")
@@ -1014,7 +1014,7 @@ def main() -> None:
         cli_stop(args.data_dir)
         return
     if args.data_dir is None:
-        parser.error("需要指定数据目录")
+        _, args.data_dir = resolve_running(None)
 
     rt = Runtime(args.data_dir)
     if args.bootstrap_only:
