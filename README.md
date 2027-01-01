@@ -4,7 +4,9 @@
   <img src="image.jpg" alt="HonLader" width="240" />
 </p>
 
-HonLader 本地/分布式运行器：一个 Python 文件管理 PostgreSQL、Redis、ZITADEL、HonLader-login、Console BFF 的初始化、启动、日志汇总与守护。不依赖 systemd、Docker 或 process-compose；可直接运行，也可由 [orckit](https://github.com/dominicbartl/orckit) 等进程管理器托管。
+HonLader 本地/分布式运行器：一个 Python 文件管理 PostgreSQL、Redis、ZITADEL、HonLader-login、Console BFF、Caddy 统一入口与可选远程 MCP 的初始化、启动、日志汇总与守护。不依赖 systemd、Docker 或 process-compose；可直接运行，也可由 [orckit](https://github.com/dominicbartl/orckit) 等进程管理器托管。
+
+**单端口入口**：`roles.proxy: true` 时由 Caddy 把 Console、登录页、ZITADEL 协议与远程 MCP 统一到一个端口，其余 HTTP 服务只绑定 `network.local_bind`。本地用 HTTP，公网只需把 `external_scheme` 改为 `https` 即可启用自动证书。
 
 ## 登录 UI
 
@@ -25,7 +27,7 @@ git clone https://github.com/HonLaderDev/HonLader-login.git ../HonLader-login
 python3 honlader_server.py <数据目录>
 ```
 
-只需一个参数：数据目录。目录不存在或缺少配置时会自动初始化，然后启动本机承担的服务并守护；所有服务日志按 `[postgres]` / `[redis]` / `[zitadel]` / `[login]` / `[console-bff]` 前缀统一输出到当前终端，同时写入 `<数据目录>/data/logs/<name>.log`。任一服务退出会自动重启，Ctrl-C / SIGTERM 优雅停全栈。
+只需一个参数：数据目录。目录不存在或缺少配置时会自动初始化，然后启动本机承担的服务并守护；所有服务日志按 `[postgres]` / `[redis]` / `[zitadel]` / `[login]` / `[console-bff]` / `[mcp]` / `[ops]` / `[proxy]` 前缀统一输出到当前终端，同时写入 `<数据目录>/data/logs/<name>.log`。任一服务退出会自动重启，Ctrl-C / SIGTERM 优雅停全栈。
 
 也可先只初始化：
 
@@ -39,11 +41,13 @@ python3 honlader_server.py <数据目录> --bootstrap-only
 <数据目录>/
 ├── config.yaml       # 统一非敏感配置（中文注释）
 ├── secrets.env       # 敏感配置（chmod 600，禁止提交 Git）
+├── bin/caddy         # 自动下载或手动放置的 Caddy（可选）
 └── data/
     ├── pg/           # PostgreSQL PGDATA（仅本机运行 PostgreSQL 时使用）
     ├── redis/        # Redis 数据
-    ├── run/          # pid、unix socket、launcher.argv、restart.flag
+    ├── run/          # pid、unix socket、launcher.argv、restart.flag、Caddyfile
     ├── logs/         # 各服务日志
+    ├── caddy-home/   # Caddy 本地证书与配置存储（保证数据自包含）
     └── *.pat / system-user-1.pem / system-user-1.pub
 ```
 
@@ -62,6 +66,9 @@ roles:
   zitadel: true
   login: true
   console_bff: true
+  ops: false
+  mcp: false
+  proxy: true
 
 # 角色为 false 时必须填写对应远端地址
 endpoints:
@@ -73,21 +80,32 @@ endpoints:
   zitadel_external_url:
   login_base_uri:
   console_bff_url:
+  mcp_url:
 
 network:
   domain: localhost           # 主域名（ZITADEL ExternalDomain / OIDC issuer）
   extra_domains: [127.0.0.1]  # 额外绑定域名，启动时自动通过 System API 注册
-  external_port: 8080
+  external_scheme: http       # 本地 http；公网 https（自动申请证书）
+  external_port: 8080         # 唯一对外入口端口（Caddy）
+  console_bff_port: 8082      # Console BFF 内部端口（仅回环）
   zitadel_port: 8081
   login_port: 3000
   postgres_port: 5432
   redis_port: 6379
-  local_bind: 127.0.0.1       # 本机 PG/Redis 监听地址
+  ops_port: 9091
+  mcp_host: 127.0.0.1
+  mcp_port: 9092
+  local_bind: 127.0.0.1       # 本机内部服务监听地址
 
 paths:
   console_bff_root:           # 留空默认 ../HonLader-console-bff
   console_web_dist:           # 留空默认 ../HonLader-console-web/dist
   login_dist:                 # 默认 ../HonLader-login/dist，包含 current 发布版
+  mcp_root:                   # 默认 ../HonLader-mcp
+  caddy_binary:               # 默认 <数据目录>/bin/caddy，缺失时下载官方静态二进制
+
+mcp:
+  public_url:                 # 留空时 http 模式不启用远程 OAuth；https 模式自动推导为 <issuer>/mcp
 
 postgres:
   database: zitadel
@@ -96,6 +114,23 @@ postgres:
 ```
 
 `secrets.env` 存放 `ZITADEL_MASTERKEY`、`ZITADEL_SESSION_COOKIE_SECRET`、数据库密码、初始管理员密码、Console BFF 机密，以及跨设备运行 HonLader-login 时所需的 `ZITADEL_LOGIN_CLIENT_PAT`。多机部署时按角色分别配置，只向各节点提供所需的机密。
+
+## 统一入口（Caddy）
+
+`roles.proxy: true` 时启动器按 `config.yaml` 生成 `<数据目录>/data/run/Caddyfile` 并拉起 Caddy，Host 头原样透传（ZITADEL 按 Host 解析实例，Console BFF 校验规范 Host），`/mcp` 禁用缓冲以支持流式响应：
+
+| 路径 | 上游 | 说明 |
+| --- | --- | --- |
+| `/ui/v2/login*` | HonLader-login | 保留 `/ui/v2/login` 前缀 |
+| `/mcp` | 远程 MCP | 仅在启用 HTTPS 公开地址时注册 |
+| 其余路径 | Console BFF | 由 BFF 继续反代 ZITADEL 协议与管理 API |
+
+受控运维组件 `127.0.0.1:9091` 不挂到公网入口，只由 BFF 调度。Caddy 按 `paths.caddy_binary` → 系统 `PATH` → 官方静态二进制自动下载的顺序定位；本地证书与配置写入 `data/caddy-home`，不污染系统目录。
+
+- **本地 HTTP**：`external_scheme: http`、`external_port: 8080`，issuer 保持 `http://localhost:8080`，不启用远程 MCP OAuth。
+- **公网 HTTPS**：`external_scheme: https`、`domain: auth.example.com`、`external_port: 443`，Caddy 自动申请证书；issuer、`CONSOLE_MCP_BASE_URL`、`CONSOLE_MCP_PUBLIC_URL` 与 Origin 白名单统一推导。本地 HTTPS 测试（如 `localhost:8443`）使用 `tls internal` 自签证书。
+
+切换 HTTP/HTTPS 会改变 OIDC issuer，已建立的 MCP 授权连接需要重新授权。
 
 ## 拆分部署
 
@@ -107,6 +142,7 @@ postgres:
 | B | `postgres`、`redis` | 无 |
 | C | `login` | `zitadel_api_url`，并在 secrets.env 填 `ZITADEL_LOGIN_CLIENT_PAT` |
 | D | `console_bff` | `postgres_host`、`redis_host`、`zitadel_api_url` |
+| E | `proxy` | `console_bff_url`、`login_base_uri`、`mcp_url`（按需要转发的目标填写） |
 
 启动前会等待所需远端依赖就绪；`--status` 会显示本机角色与各远端端点状态。
 

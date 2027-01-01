@@ -25,7 +25,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 ACTIONS = frozenset({"stack_status", "stack_logs", "stack_restart", "stack_stop"})
-SERVICES = ("postgres", "redis", "zitadel", "login", "console-bff", "mcp", "ops")
+SERVICES = ("postgres", "redis", "zitadel", "login", "console-bff", "mcp", "ops", "proxy")
 MAX_BODY = 4096
 MAX_LOG_BYTES = 64 * 1024
 REDACT = re.compile(
@@ -40,9 +40,9 @@ def process_alive(pid: int) -> bool:
     return True
 
 
-def http_ok(url: str) -> bool:
+def http_ok(url: str, *, headers: dict[str, str] | None = None) -> bool:
     try:
-        with urllib.request.urlopen(url, timeout=3) as resp:
+        with urllib.request.urlopen(urllib.request.Request(url, headers=headers or {}), timeout=3) as resp:
             return 200 <= resp.status < 400
     except (urllib.error.URLError, OSError, ValueError):
         return False
@@ -73,11 +73,20 @@ class OpsAgent:
                     alive = False
             services[name] = {"pid": alive, "enabled": self.roles.get(name.replace("-", "_"), False)}
         bind = self.cfg.get("HONLADER_LOCAL_BIND", "127.0.0.1")
-        ext_port = self.cfg.get("HONLADER_EXTERNAL_PORT", "8080")
-        services["console-bff"]["ready"] = http_ok(f"http://{bind}:{ext_port}/api/v1/health")
+        bff_port = self.cfg.get("HONLADER_CONSOLE_BFF_PORT", "8082")
+        services["console-bff"]["ready"] = http_ok(
+            f"http://{bind}:{bff_port}/api/v1/health",
+            headers={"Host": self.cfg.get("HONLADER_CANONICAL_HOST", "localhost:8080")})
         login_port = self.cfg.get("HONLADER_LOGIN_PORT", "3000")
         services["login"]["ready"] = http_ok(
             f"http://{bind}:{login_port}/ui/v2/login/healthy")
+        if services["proxy"]["enabled"]:
+            scheme = self.cfg.get("HONLADER_EXTERNAL_SCHEME", "http")
+            ext_port = self.cfg.get("HONLADER_EXTERNAL_PORT", "8080")
+            domain = self.cfg.get("HONLADER_DOMAIN", "localhost")
+            default_port = (scheme == "http" and ext_port == "80") or (scheme == "https" and ext_port == "443")
+            entry = f"{scheme}://{domain}" + ("" if default_port else f":{ext_port}")
+            services["proxy"]["ready"] = http_ok(f"{entry}/api/v1/health")
         return {"status": "ok", "services": services}
 
     def logs(self, service: str, lines: int) -> dict:
