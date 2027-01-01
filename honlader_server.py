@@ -57,6 +57,7 @@ CONFIG_KEYS = {
     "network.postgres_port": "HONLADER_PG_PORT",
     "network.redis_port": "HONLADER_REDIS_PORT",
     "network.extra_domains": "HONLADER_EXTRA_DOMAINS",
+    "network.local_bind": "HONLADER_LOCAL_BIND",
     "paths.console_bff_root": "CONSOLE_BFF_ROOT",
     "paths.console_web_dist": "CONSOLE_WEB_DIST",
     "paths.login_archive": "ZITADEL_LOGIN_ARCHIVE",
@@ -77,13 +78,14 @@ stack:
 
 # 网络与端口：同机启动多个实例时，每个实例必须使用不同端口
 network:
-  domain: 127.0.0.1             # 主域名（ZITADEL ExternalDomain / OIDC issuer）
+  domain: localhost              # 主域名（ZITADEL ExternalDomain / OIDC issuer）
   external_port: 8080           # Console BFF 对外入口端口（OIDC issuer 端口）
   zitadel_port: 8081            # ZITADEL 内部端口，仅本机访问
   login_port: 3000              # Login V2 登录页端口
   postgres_port: 5432           # 本实例 PostgreSQL 端口
   redis_port: 6379              # 本实例 Redis 端口
-  extra_domains: [localhost]    # 额外绑定域名，启动时通过 System API 自动注册，可写多个
+  extra_domains: [127.0.0.1]    # 额外绑定域名，启动时通过 System API 自动注册，可写多个
+  local_bind: 127.0.0.1         # 本机数据库/Redis 监听地址（仅内部通信）
 
 # 路径：留空则自动按启动器所在仓库的兄弟目录推导
 paths:
@@ -121,7 +123,7 @@ CONSOLE_CLIENT_ID=
 CONSOLE_CLIENT_SECRET=
 CONSOLE_MACHINE_PAT=
 CONSOLE_SESSION_ENCRYPTION_KEY=
-CONSOLE_POSTGRES_DSN=postgres://console:console@127.0.0.1:5432/honlader_console?sslmode=disable
+CONSOLE_POSTGRES_DSN=
 """
 
 
@@ -305,7 +307,8 @@ class Runtime:
             raise RuntimeError(f"缺少 {self.config_file}，先运行 --bootstrap-only")
         self.cfg = parse_config(self.config_file)
         self.secrets = parse_secrets(self.secrets_file) if self.secrets_file.is_file() else {}
-        domain = self.cfg.get("HONLADER_DOMAIN", "127.0.0.1")
+        domain = self.cfg.get("HONLADER_DOMAIN", "localhost")
+        bind = self.cfg.get("HONLADER_LOCAL_BIND", "localhost")
         ext_port = self.cfg.get("HONLADER_EXTERNAL_PORT", "8080")
         zitadel_port = self.cfg.get("ZITADEL_PORT", "8081")
         login_port = self.cfg.get("HONLADER_LOGIN_PORT", "3000")
@@ -320,13 +323,14 @@ class Runtime:
         env.update(self.secrets)
         env.update({
             "HONLADER_DOMAIN": domain,
+            "HONLADER_LOCAL_BIND": bind,
             "HONLADER_EXTERNAL_PORT": ext_port,
             "ZITADEL_PORT": zitadel_port,
             "HONLADER_LOGIN_PORT": login_port,
             "HONLADER_PG_PORT": pg_port,
             "HONLADER_REDIS_PORT": redis_port,
             "HONLADER_STACK": stack,
-            "ZITADEL_DATABASE_POSTGRES_HOST": "127.0.0.1",
+            "ZITADEL_DATABASE_POSTGRES_HOST": bind,
             "ZITADEL_DATABASE_POSTGRES_PORT": pg_port,
             "ZITADEL_DATABASE_POSTGRES_ADMIN_SSL_MODE": "disable",
             "ZITADEL_DATABASE_POSTGRES_USER_SSL_MODE": "disable",
@@ -361,7 +365,7 @@ class Runtime:
             "CONSOLE_OIDC_ISSUER": issuer,
             "CONSOLE_REDIRECT_URI": f"{issuer}/ui/console/auth/callback",
             "CONSOLE_POST_LOGOUT_REDIRECT_URI": f"{issuer}/ui/console/signedout",
-            "CONSOLE_REDIS_ADDR": f"127.0.0.1:{redis_port}",
+            "CONSOLE_REDIS_ADDR": f"{bind}:{redis_port}",
             "CONSOLE_REDIS_KEY_PREFIX": f"{stack}-console:",
         })
         env.setdefault("ZITADEL_LOCAL_ADMIN_PASSWORD", "Admin123!Local")
@@ -372,10 +376,10 @@ class Runtime:
         dsn = self.secrets.get("CONSOLE_POSTGRES_DSN", "")
         if dsn:
             import re
-            dsn = re.sub(r"@127\.0\.0\.1:\d+/", f"@127.0.0.1:{pg_port}/", dsn)
+            dsn = re.sub(r"@[^/]+:\d+/", f"@{bind}:{pg_port}/", dsn)
         else:
             pw = self.secrets.get("ZITADEL_DATABASE_POSTGRES_ADMIN_PASSWORD", "postgres")
-            dsn = f"postgres://postgres:{pw}@127.0.0.1:{pg_port}/honlader_console?sslmode=disable"
+            dsn = f"postgres://postgres:{pw}@{bind}:{pg_port}/honlader_console?sslmode=disable"
         env["CONSOLE_POSTGRES_DSN"] = dsn
         env["CONSOLE_STATIC_ROOT"] = env["CONSOLE_WEB_DIST"]
         self.env = env
@@ -388,7 +392,7 @@ class Runtime:
         return p if p.is_absolute() else (REPO.parent / p).resolve()
 
     def _psql(self, database: str, sql: str, *, check: bool) -> str:
-        cmd = ["psql", "-h", "127.0.0.1", "-p", self.env["HONLADER_PG_PORT"],
+        cmd = ["psql", "-h", self.env["HONLADER_LOCAL_BIND"], "-p", self.env["HONLADER_PG_PORT"],
                "-U", self.env.get("ZITADEL_DATABASE_POSTGRES_ADMIN_USERNAME", "postgres"),
                "-d", database, "-v", "ON_ERROR_STOP=1", "-tAc", sql]
         res = run(cmd, env=self.env, check=check, capture=True)
@@ -525,11 +529,12 @@ class Runtime:
         ext = self.env["HONLADER_EXTERNAL_PORT"]
         zitadel = self.env["ZITADEL_PORT"]
         login = self.env["HONLADER_LOGIN_PORT"]
+        bind = self.env["HONLADER_LOCAL_BIND"]
         pg = self.env["HONLADER_PG_PORT"]
         redis = self.env["HONLADER_REDIS_PORT"]
         print(f"数据目录: {self.root}")
-        print(f"PostgreSQL :{pg}: {'OK' if tcp_ok('127.0.0.1', int(pg)) else 'DOWN'}")
-        print(f"Redis :{redis}: {'OK' if tcp_ok('127.0.0.1', int(redis)) else 'DOWN'}")
+        print(f"PostgreSQL :{pg}: {'OK' if tcp_ok(bind, int(pg)) else 'DOWN'}")
+        print(f"Redis :{redis}: {'OK' if tcp_ok(bind, int(redis)) else 'DOWN'}")
         print(f"ZITADEL 内部 :{zitadel}: {'OK' if http_ok(f'http://{domain}:{zitadel}/debug/ready') else 'DOWN'}")
         print(f"Console BFF :{ext}: {'OK' if http_ok(f'http://{domain}:{ext}/api/v1/health') else 'DOWN'}")
         print(f"Login V2 :{login}: {'OK' if http_ok(f'http://{domain}:{login}/ui/v2/login/healthy') else 'DOWN'}")
@@ -617,11 +622,11 @@ def supervisor(rt: Runtime) -> None:
         return as_postgres(
             pg_compat_env + [str(rt.pgbin[1]), "-D", str(rt.pgdata),
                              "-p", rt.env["HONLADER_PG_PORT"], "-k", str(rt.run_dir),
-                             "-c", "listen_addresses=127.0.0.1"] + pg_compat_opts +
+                             "-c", f"listen_addresses={rt.env['HONLADER_LOCAL_BIND']}"] + pg_compat_opts +
             ["-c", f"unix_socket_directories={rt.run_dir}"])
 
     def redis_cmd() -> list[str]:
-        return ["redis-server", "--bind", "127.0.0.1", "--port", rt.env["HONLADER_REDIS_PORT"],
+        return ["redis-server", "--bind", rt.env["HONLADER_LOCAL_BIND"], "--port", rt.env["HONLADER_REDIS_PORT"],
                 "--dir", str(rt.redis_data), "--dbfilename", "dump.rdb",
                 "--pidfile", str(rt.run_dir / "redis-server.pid"),
                 "--logfile", str(rt.logs / "redis.log"),
@@ -675,7 +680,7 @@ def supervisor(rt: Runtime) -> None:
         pid_file.unlink(missing_ok=True)
 
     try:
-        log(f"启动 PostgreSQL 127.0.0.1:{rt.env['HONLADER_PG_PORT']} ({rt.pgdata})")
+        log(f"启动 PostgreSQL {rt.env['HONLADER_LOCAL_BIND']}:{rt.env['HONLADER_PG_PORT']} ({rt.pgdata})")
         builders["postgres"]().start()
         wait_until("PostgreSQL", lambda: rt.psql_query("postgres", "SELECT 1") == "1", 30)
 
@@ -693,7 +698,7 @@ def supervisor(rt: Runtime) -> None:
                 log(f"已创建数据库 {db}")
         rt.psql_exec("postgres", f'GRANT ALL ON DATABASE "{main_db}" TO {user};')
 
-        log(f"启动 Redis 127.0.0.1:{rt.env['HONLADER_REDIS_PORT']}")
+        log(f"启动 Redis {rt.env['HONLADER_LOCAL_BIND']}:{rt.env['HONLADER_REDIS_PORT']}")
         builders["redis"]().start()
         wait_until("Redis", lambda: subprocess.run(
             ["redis-cli", "-p", rt.env["HONLADER_REDIS_PORT"], "ping"],
@@ -711,7 +716,7 @@ def supervisor(rt: Runtime) -> None:
         log(f"启动 Login V2 0.0.0.0:{rt.env['HONLADER_LOGIN_PORT']}")
         builders["login"]().start()
         wait_until("Login V2", lambda: http_ok(
-            f"http://127.0.0.1:{rt.env['HONLADER_LOGIN_PORT']}/ui/v2/login/healthy"), 60)
+            f"http://{rt.env['HONLADER_DOMAIN']}:{rt.env['HONLADER_LOGIN_PORT']}/ui/v2/login/healthy"), 60)
 
         dist = Path(rt.env["CONSOLE_WEB_DIST"])
         if not (dist / "current" / "index.html").is_file():
