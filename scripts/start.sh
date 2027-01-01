@@ -47,7 +47,23 @@ export ZITADEL_API_URL="$LOGIN_API_URL"
 export ZITADEL_SERVICE_USER_TOKEN_FILE="$ROOT/data/login-client.pat"
 export NODE_PATH="$ROOT/login/.next/node_modules:$ROOT/login/apps/login/node_modules"
 
-# process-compose API port must not collide with ZITADEL's public 8080.
+# process-compose API port must not collide with the public Console BFF entrypoint.
 export PC_PORT_NUM=19880
+
+# HonLader Console BFF: public entrypoint, internal ZITADEL upstream and static release.
+CONSOLE_BFF_ROOT="${CONSOLE_BFF_ROOT:-$ROOT/../HonLader-console-bff}"
+CONSOLE_WEB_DIST="${CONSOLE_WEB_DIST:-$ROOT/../HonLader-console-web/dist}"
+export CONSOLE_BFF_ROOT CONSOLE_BFF_BIN="${CONSOLE_BFF_BIN:-$CONSOLE_BFF_ROOT/bin/console-bff}"
+[[ -x "$CONSOLE_BFF_BIN" ]] || { echo "Console BFF binary missing: $CONSOLE_BFF_BIN (run: cd '$CONSOLE_BFF_ROOT' && go build -o bin/console-bff ./cmd/server)" >&2; exit 1; }
+[[ -f "$CONSOLE_WEB_DIST/current/index.html" ]] || { echo "Console frontend release missing: $CONSOLE_WEB_DIST/current/index.html (run: cd '$ROOT/../HonLader-console-web' && bash scripts/release.sh)" >&2; exit 1; }
+
+export CONSOLE_LISTEN_ADDR=":${HONLADER_EXTERNAL_PORT}"
+export CONSOLE_ZITADEL_UPSTREAM="http://${HONLADER_DOMAIN}:${ZITADEL_PORT}"
+export CONSOLE_CANONICAL_HOST="${HONLADER_DOMAIN}:${HONLADER_EXTERNAL_PORT}"
+export CONSOLE_OIDC_ISSUER="http://${HONLADER_DOMAIN}:${HONLADER_EXTERNAL_PORT}"
+export CONSOLE_REDIRECT_URI="${CONSOLE_OIDC_ISSUER}/ui/console/auth/callback"
+export CONSOLE_POST_LOGOUT_REDIRECT_URI="${CONSOLE_OIDC_ISSUER}/ui/console/signedout"
+export CONSOLE_STATIC_ROOT="$CONSOLE_WEB_DIST"
+export CONSOLE_REDIS_ADDR="${CONSOLE_REDIS_ADDR:-127.0.0.1:6379}"
 
 exec process-compose up -f "$ROOT/config/process-compose.yaml" "$@"

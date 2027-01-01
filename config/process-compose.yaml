@@ -3,7 +3,8 @@
 version: "0.5"
 
 processes:
-  # ZITADEL v4 API + Console: OIDC Provider, all env vars exported by start.sh
+  # ZITADEL v4 API + Console: OIDC Provider, all env vars exported by start.sh.
+  # Listens on the internal port only; HonLader Console BFF owns the public entrypoint.
   zitadel:
     command: zitadel start-from-init --masterkeyFromEnv --tlsMode disabled --init-projections
     working_dir: "${HONLADER_ROOT}"
@@ -13,11 +14,33 @@ processes:
     readiness_probe:
       http_get:
         host: ${HONLADER_DOMAIN}
-        port: ${HONLADER_EXTERNAL_PORT}
+        port: ${ZITADEL_PORT}
         path: /debug/ready
       initial_delay_seconds: 3
       period_seconds: 5
       timeout_seconds: 15
+      success_threshold: 1
+      failure_threshold: 30
+
+  # HonLader Console BFF: public :8080 entrypoint, static release, Console API,
+  # OIDC RP callback and reverse proxy to ZITADEL on the internal port.
+  console-bff:
+    command: "${CONSOLE_BFF_BIN}"
+    working_dir: "${CONSOLE_BFF_ROOT}"
+    log_location: "${HONLADER_ROOT}/data/logs/console-bff.log"
+    depends_on:
+      zitadel:
+        condition: process_healthy
+    availability:
+      restart: on_failure
+    readiness_probe:
+      http_get:
+        host: ${HONLADER_DOMAIN}
+        port: ${HONLADER_EXTERNAL_PORT}
+        path: /api/v1/health
+      initial_delay_seconds: 2
+      period_seconds: 5
+      timeout_seconds: 5
       success_threshold: 1
       failure_threshold: 30
 
