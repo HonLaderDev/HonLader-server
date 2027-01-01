@@ -121,6 +121,21 @@ class ProxyConfigTests(unittest.TestCase):
             'window.__CONSOLE_API_BASE__ = "http://localhost:8080";',
         )
 
+    def test_brand_env_and_admin_login_name(self):
+        self.rt.config_file.write_text(
+            "roles:\n  proxy: true\n  console_bff: true\n  zitadel: true\n"
+            "network:\n  domain: localhost\n  external_scheme: http\n  external_port: 8080\n"
+            "brand:\n  name: HonLader\n  admin_username: admin\n"
+            "  primary_color: '#112233'\n  disable_watermark: true\n"
+        )
+        self.rt.load()
+        self.assertEqual(self.rt.env["ZITADEL_FIRSTINSTANCE_INSTANCENAME"], "HonLader")
+        self.assertEqual(self.rt.env["ZITADEL_FIRSTINSTANCE_ORG_NAME"], "HonLader")
+        self.assertEqual(self.rt.env["ZITADEL_FIRSTINSTANCE_ORG_HUMAN_USERNAME"], "admin")
+        self.assertEqual(self.rt.env["ZITADEL_DEFAULTINSTANCE_LABELPOLICY_PRIMARYCOLOR"], "#112233")
+        self.assertEqual(self.rt.env["ZITADEL_DEFAULTINSTANCE_LABELPOLICY_DISABLEWATERMARK"], "true")
+        self.assertEqual(self.rt.admin_login_name(), "admin@honlader.localhost")
+
     def test_cross_site_cookie_samesite_none_requires_secure(self):
         self.rt.config_file.write_text(
             "roles:\n  proxy: true\n  console_bff: true\n  web: false\n"
@@ -131,6 +146,63 @@ class ProxyConfigTests(unittest.TestCase):
         self.assertEqual(self.rt.env["CONSOLE_WEB_ORIGINS"], "https://app.example.com")
         self.assertEqual(self.rt.env["CONSOLE_COOKIE_SAMESITE"], "none")
         self.assertEqual(self.rt.env["CONSOLE_SECURE_COOKIE"], "true")
+
+
+class BrandingApplyTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.rt = Runtime(Path(tmp.name))
+        self.rt.config_file.write_text("roles:\n  zitadel: true\nnetwork:\n  domain: localhost\n")
+        self.rt.secrets_file.write_text("ZITADEL_SESSION_COOKIE_SECRET=" + "x" * 32 + "\n")
+        self.rt.load()
+        self.rt.data.mkdir(exist_ok=True)
+        self.rt.env["HONLADER_BRAND_LOGO"] = str(self.rt.data / "logo.jpg")
+        self.rt.env["HONLADER_BRAND_ICON"] = str(self.rt.data / "logo.jpg")
+        (self.rt.data / "logo.jpg").write_bytes(b"fake-image")
+        (self.rt.data / "admin.pat").write_text("test-pat", encoding="utf-8")
+        self.calls = []
+        self.uploads = []
+
+        def fake_admin(method, path, body=None):
+            self.calls.append((method, path, body))
+            if method == "GET" and path.startswith("/admin/v1/text/default/message/"):
+                return {"customText": {
+                    "title": "Zitadel - Init User",
+                    "preHeader": "Init",
+                    "subject": "Init",
+                    "greeting": "Hi {{.DisplayName}},",
+                    "text": "Created in Zitadel.",
+                    "buttonText": "Finish",
+                    "details": {},
+                }}
+            return {}
+
+        def fake_run(cmd, *args, **kwargs):
+            self.uploads.append(cmd)
+
+        self.rt._admin_request = fake_admin
+        import honlader_server
+        self.orig_run = honlader_server.run
+        honlader_server.run = fake_run
+        self.addCleanup(setattr, honlader_server, "run", self.orig_run)
+
+    def test_apply_branding_order_and_flat_message_body(self):
+        self.rt.apply_branding()
+        methods = [(m, p) for m, p, _ in self.calls]
+        policy_update = methods.index(("PUT", "/admin/v1/policies/label"))
+        activation = methods.index(("POST", "/admin/v1/policies/label/_activate"))
+        self.assertEqual(len(self.uploads), 4)
+        self.assertLess(policy_update, activation)
+        self.assertTrue(all("/assets/v1/instance/policy/label/" in cmd[4] for cmd in self.uploads))
+        writes = [(p, b) for m, p, b in self.calls if m == "PUT" and p.startswith("/admin/v1/text/message/")]
+        self.assertEqual(len(writes), len(self.rt.MESSAGE_TYPES) * 2)
+        for path, body in writes:
+            self.assertNotIn("customText", body)
+            self.assertEqual(body["title"], "HonLader - Init User")
+            self.assertEqual(body["text"], "Created in HonLader.")
+            self.assertEqual(body["button_text"], "Finish")
+        self.assertTrue((self.rt.data / "brand.applied").is_file())
 
 
 if __name__ == "__main__":

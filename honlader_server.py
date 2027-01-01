@@ -31,6 +31,7 @@ import http.client
 import json
 import os
 import platform
+import re
 import secrets as pysecrets
 import shlex
 import shutil
@@ -96,6 +97,16 @@ CONFIG_KEYS = {
     "web.api_base_url": "HONLADER_WEB_API_BASE_URL",
     "web.origins": "HONLADER_WEB_ORIGINS",
     "web.cookie_samesite": "HONLADER_WEB_COOKIE_SAMESITE",
+    "brand.name": "HONLADER_BRAND_NAME",
+    "brand.admin_username": "HONLADER_BRAND_ADMIN_USERNAME",
+    "brand.admin_firstname": "HONLADER_BRAND_ADMIN_FIRSTNAME",
+    "brand.admin_lastname": "HONLADER_BRAND_ADMIN_LASTNAME",
+    "brand.primary_color": "HONLADER_BRAND_PRIMARY_COLOR",
+    "brand.primary_color_dark": "HONLADER_BRAND_PRIMARY_COLOR_DARK",
+    "brand.disable_watermark": "HONLADER_BRAND_DISABLE_WATERMARK",
+    "brand.hide_login_name_suffix": "HONLADER_BRAND_HIDE_LOGIN_NAME_SUFFIX",
+    "brand.logo": "HONLADER_BRAND_LOGO",
+    "brand.icon": "HONLADER_BRAND_ICON",
     "postgres.database": "ZITADEL_DATABASE_POSTGRES_DATABASE",
     "postgres.admin_user": "ZITADEL_DATABASE_POSTGRES_ADMIN_USERNAME",
     "postgres.user": "ZITADEL_DATABASE_POSTGRES_USER_USERNAME",
@@ -176,6 +187,19 @@ web:
   origins:                      # 允许跨域访问 BFF 的 Origin 白名单，逗号分隔；留空由 web.url 推导
   cookie_samesite: lax          # lax / none；跨站 HTTPS 需 none（自动开启 Secure Cookie）
 
+# 品牌化：实例名/默认组织名、初始管理员、登录页配色与 Logo（首次初始化生效）
+brand:
+  name: HonLader                # 实例名与默认组织名，决定组织域名 <slug>.<domain> 与管理员邮箱后缀
+  admin_username: admin         # 初始管理员用户名，完整账号 <admin_username>@<slug>.<domain>
+  admin_firstname: HonLader     # 管理员名
+  admin_lastname: Admin         # 管理员姓
+  primary_color: "#5469d4"      # 登录页主色（浅色）
+  primary_color_dark: "#2073c4" # 登录页主色（深色）
+  disable_watermark: true       # 关闭登录页 ZITADEL 水印
+  hide_login_name_suffix: true  # 隐藏登录名中的组织域名后缀
+  logo:                         # 登录页 Logo 图片路径，留空则使用仓库 image.jpg
+  icon:                         # 登录页图标/favicon 路径，留空则不上传
+
 # PostgreSQL：数据固定存放在 <数据目录>/data/pg，账号密码见 secrets.env
 postgres:
   database: zitadel             # ZITADEL 主数据库名
@@ -198,7 +222,7 @@ ZITADEL_SESSION_COOKIE_SECRET={cookie_secret}
 ZITADEL_DATABASE_POSTGRES_ADMIN_PASSWORD=postgres
 ZITADEL_DATABASE_POSTGRES_USER_PASSWORD=zitadel
 
-# 初始 Console 管理员密码（zitadel-admin@zitadel.<domain>）
+# 初始 Console 管理员密码（用户名与域名由 config.yaml brand 与 network.domain 决定）
 ZITADEL_LOCAL_ADMIN_PASSWORD=Admin123!Local
 
 # HonLader-login 跨设备运行时可填入 ZITADEL 生成的 login-client.pat（留空则读取本机 data/login-client.pat）
@@ -705,7 +729,29 @@ class Runtime:
             env["CONSOLE_MCP_OPS_TOKEN"] = self.secrets.get("CONSOLE_MCP_OPS_TOKEN", "")
         elif cfg.get("CONSOLE_MCP_OPS_URL"):
             env["CONSOLE_MCP_OPS_URL"] = cfg["CONSOLE_MCP_OPS_URL"]
+        brand_name = cfg.get("HONLADER_BRAND_NAME", "HonLader")
+        admin_first = cfg.get("HONLADER_BRAND_ADMIN_FIRSTNAME", "HonLader")
+        admin_last = cfg.get("HONLADER_BRAND_ADMIN_LASTNAME", "Admin")
+        env.update({
+            "ZITADEL_FIRSTINSTANCE_INSTANCENAME": brand_name,
+            "ZITADEL_FIRSTINSTANCE_ORG_NAME": brand_name,
+            "ZITADEL_FIRSTINSTANCE_ORG_HUMAN_USERNAME": cfg.get("HONLADER_BRAND_ADMIN_USERNAME", "admin"),
+            "ZITADEL_FIRSTINSTANCE_ORG_HUMAN_FIRSTNAME": admin_first,
+            "ZITADEL_FIRSTINSTANCE_ORG_HUMAN_LASTNAME": admin_last,
+            "ZITADEL_FIRSTINSTANCE_ORG_HUMAN_DISPLAYNAME": f"{admin_first} {admin_last}".strip(),
+            "ZITADEL_DEFAULTINSTANCE_INSTANCENAME": brand_name,
+            "ZITADEL_DEFAULTINSTANCE_ORG_NAME": brand_name,
+            "ZITADEL_DEFAULTINSTANCE_LABELPOLICY_DISABLEWATERMARK": cfg.get("HONLADER_BRAND_DISABLE_WATERMARK", "true"),
+            "ZITADEL_DEFAULTINSTANCE_LABELPOLICY_HIDELOGINNAMESUFFIX": cfg.get("HONLADER_BRAND_HIDE_LOGIN_NAME_SUFFIX", "true"),
+            "ZITADEL_DEFAULTINSTANCE_LABELPOLICY_PRIMARYCOLOR": cfg.get("HONLADER_BRAND_PRIMARY_COLOR", "#5469d4"),
+            "ZITADEL_DEFAULTINSTANCE_LABELPOLICY_PRIMARYCOLORDARK": cfg.get("HONLADER_BRAND_PRIMARY_COLOR_DARK", "#2073c4"),
+            "ZITADEL_DEFAULTINSTANCE_PRIVACYPOLICY_SUPPORTEMAIL": f"support@{domain}",
+        })
         env.setdefault("ZITADEL_LOCAL_ADMIN_PASSWORD", "Admin123!Local")
+        env["HONLADER_BRAND_LOGO"] = str(self._resolve_path(
+            cfg.get("HONLADER_BRAND_LOGO"), REPO / "image.jpg"))
+        icon = cfg.get("HONLADER_BRAND_ICON")
+        env["HONLADER_BRAND_ICON"] = str(self._resolve_path(icon, REPO / "image.jpg")) if icon else ""
         env["CONSOLE_BFF_ROOT"] = str(self._resolve_path(
             cfg.get("CONSOLE_BFF_ROOT"), REPO.parent / "HonLader-console-bff"))
         env["CONSOLE_WEB_DIST"] = str(self._resolve_path(
@@ -889,6 +935,96 @@ class Runtime:
         for domain in dict.fromkeys(domains):
             self.add_domain(domain)
 
+    MESSAGE_TYPES = ("init", "invite_user", "password_change", "passwordless_registration",
+                     "passwordreset", "verifyemail", "verifyemailotp", "verifyphone",
+                     "verifysmsotp", "domainclaimed")
+    # 默认邮件文案字段 -> Admin API 写入字段名（扁平请求体）
+    # Built-in message text fields -> Admin API flat request body fields
+    MESSAGE_FIELDS = (("title", "title"), ("preHeader", "pre_header"), ("subject", "subject"),
+                      ("greeting", "greeting"), ("text", "text"),
+                      ("buttonText", "button_text"), ("footerText", "footer_text"))
+
+    def _admin_request(self, method: str, path: str, body: dict | None = None) -> dict:
+        """使用初始管理员 PAT 调用 ZITADEL Admin API。"""
+        pat_file = self.data / "admin.pat"
+        if not pat_file.is_file():
+            raise RuntimeError(f"缺少 {pat_file}")
+        base = self.env.get("HONLADER_CONSOLE_BFF_URL") or self.env["HONLADER_ZITADEL_EXTERNAL_URL"]
+        data = json.dumps(body).encode("utf-8") if body is not None else None
+        req = urllib.request.Request(
+            base.rstrip("/") + path, data=data, method=method,
+            headers={"Authorization": "Bearer " + pat_file.read_text(encoding="utf-8").strip(),
+                     "Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            raw = resp.read()
+            return json.loads(raw) if raw else {}
+
+    def apply_branding(self) -> None:
+        """按 config.yaml brand 配置下发登录页品牌、Logo 与邮件文案（幂等）。"""
+        e = self.env
+        brand = e.get("ZITADEL_FIRSTINSTANCE_INSTANCENAME", "HonLader")
+        state = {
+            "brand": brand,
+            "primary": e.get("ZITADEL_DEFAULTINSTANCE_LABELPOLICY_PRIMARYCOLOR", "#5469d4"),
+            "primary_dark": e.get("ZITADEL_DEFAULTINSTANCE_LABELPOLICY_PRIMARYCOLORDARK", "#2073c4"),
+            "watermark": e.get("ZITADEL_DEFAULTINSTANCE_LABELPOLICY_DISABLEWATERMARK", "true"),
+            "hide_suffix": e.get("ZITADEL_DEFAULTINSTANCE_LABELPOLICY_HIDELOGINNAMESUFFIX", "true"),
+            "logo": e.get("HONLADER_BRAND_LOGO", ""),
+            "icon": e.get("HONLADER_BRAND_ICON", ""),
+        }
+        marker = self.data / "brand.applied"
+        if marker.is_file() and marker.read_text(encoding="utf-8") == json.dumps(state, sort_keys=True):
+            return
+        # 顺序：先改策略 -> 再上传素材（会生成待激活策略） -> 最后激活，确保 Logo/Icon 生效。
+        # Order: update policy -> upload assets (creates pending policy) -> activate.
+        try:
+            self._admin_request("PUT", "/admin/v1/policies/label", {
+                "primaryColor": state["primary"],
+                "primaryColorDark": state["primary_dark"],
+                "disableWatermark": state["watermark"].lower() == "true",
+                "hideLoginNameSuffix": state["hide_suffix"].lower() == "true",
+            })
+        except urllib.error.HTTPError as exc:
+            body = exc.read().decode("utf-8", "replace")
+            if "has not been changed" not in body:
+                raise
+        base = (e.get("HONLADER_CONSOLE_BFF_URL") or e["HONLADER_ZITADEL_EXTERNAL_URL"]).rstrip("/")
+        pat = (self.data / "admin.pat").read_text(encoding="utf-8").strip()
+        for kind, paths in (("logo", ("/assets/v1/instance/policy/label/logo",
+                                      "/assets/v1/instance/policy/label/logo/dark")),
+                            ("icon", ("/assets/v1/instance/policy/label/icon",
+                                      "/assets/v1/instance/policy/label/icon/dark"))):
+            asset = state[kind]
+            if asset and Path(asset).is_file():
+                for path in paths:
+                    run(["curl", "-fsS", "-X", "POST", base + path,
+                         "-H", f"Authorization: Bearer {pat}", "-F", f"file=@{asset}"])
+        self._admin_request("POST", "/admin/v1/policies/label/_activate")
+        # 默认文案只读；写入自定义文案接口为 /admin/v1/text/message/{kind}/{language}（扁平字段）。
+        # Built-in texts are read-only; custom overrides use /admin/v1/text/message/... with flat fields.
+        for lang in ("en", "zh"):
+            for kind in self.MESSAGE_TYPES:
+                try:
+                    resp = self._admin_request("GET", f"/admin/v1/text/default/message/{kind}/{lang}")
+                    text = resp.get("customText")
+                    if not isinstance(text, dict):
+                        continue
+                    body = {}
+                    for src, dst in self.MESSAGE_FIELDS:
+                        value = text.get(src)
+                        if not isinstance(value, str):
+                            continue
+                        value = re.sub(r"(?i)zitadel", brand, value)
+                        if src == "title" and not value.lower().startswith(brand.lower()):
+                            value = f"{brand} - {value}"
+                        body[dst] = value
+                    if body:
+                        self._admin_request("PUT", f"/admin/v1/text/message/{kind}/{lang}", body)
+                except (urllib.error.URLError, OSError, ValueError) as exc:
+                    log(f"邮件文案 {kind}/{lang} 更新失败: {exc}")
+        marker.write_text(json.dumps(state, sort_keys=True), encoding="utf-8")
+        log(f"已应用品牌设置: {brand}")
+
     def _instance_features(self, body: dict | None = None) -> dict:
         """仅直连本机身份服务，不将初始化凭据发送给公网入口或重定向目标。"""
         token = (self.data / "admin.pat").read_text(encoding="utf-8").strip()
@@ -942,17 +1078,25 @@ class Runtime:
         if not pat_file.is_file():
             raise RuntimeError(f"缺少 {pat_file}")
         domain = self.env["HONLADER_DOMAIN"]
+        username = self.admin_login_name()
+        safe = username.replace("'", "''")
         user = self.psql_query(self.env.get("ZITADEL_DATABASE_POSTGRES_DATABASE", "zitadel"),
-                         f"SELECT id FROM projections.users14 WHERE username = 'zitadel-admin@zitadel.{domain}' LIMIT 1")
+                         f"SELECT id FROM projections.users14 WHERE username = '{safe}' LIMIT 1")
         if not user:
-            raise RuntimeError("找不到管理员用户")
+            raise RuntimeError(f"找不到管理员用户 {username}")
         base = f"http://{domain}:{self.env['HONLADER_EXTERNAL_PORT']}"
         run(["curl", "-fsS", "-X", "POST", f"{base}/management/v1/users/{user}/password",
              "-H", f"Authorization: Bearer {pat_file.read_text().strip()}",
              "-H", "Content-Type: application/json",
              "-d", json.dumps({"password": self.env["ZITADEL_LOCAL_ADMIN_PASSWORD"],
                                "noChangeRequired": True})])
-        log(f"已重置 zitadel-admin@zitadel.{domain} 密码")
+        log(f"已重置 {username} 密码")
+
+    def admin_login_name(self) -> str:
+        """按品牌配置推导初始管理员登录名：<username>@<org-slug>.<domain>。"""
+        slug = re.sub(r"[^a-z0-9-]", "", self.env.get("ZITADEL_FIRSTINSTANCE_ORG_NAME", "HonLader")
+                      .lower().replace(" ", "-"))
+        return f"{self.env.get('ZITADEL_FIRSTINSTANCE_ORG_HUMAN_USERNAME', 'admin')}@{slug}.{self.env['HONLADER_DOMAIN']}"
 
     def status(self) -> None:
         e = self.env
@@ -1439,6 +1583,10 @@ def supervisor(rt: Runtime) -> None:
                 rt.bind_domains()
             except Exception as exc:
                 log(f"域名自动绑定失败（不影响主域名）: {exc}")
+            try:
+                rt.apply_branding()
+            except Exception as exc:
+                log(f"品牌设置下发失败（不影响启动）: {exc}")
             try:
                 rt.sync_login_v2()
             except (OSError, ValueError, RuntimeError, http.client.HTTPException) as exc:

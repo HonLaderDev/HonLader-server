@@ -125,13 +125,22 @@ web:
   origins:                    # 允许跨域访问 BFF 的 Origin 白名单，逗号分隔；留空由 web.url 推导
   cookie_samesite: lax        # lax / none；跨站 HTTPS 需 none（自动开启 Secure Cookie）
 
+brand:
+  name: HonLader             # 实例名与默认组织名（决定组织域名 honlader.<domain> 与管理员邮箱后缀）
+  admin_username: admin      # 初始管理员账号为 <admin_username>@<org-slug>.<domain>
+  primary_color: "#5469d4"   # 登录页主色；disable_watermark / hide_login_name_suffix 默认 true
+  logo:                      # 登录页 Logo 路径，留空使用仓库 image.jpg
+  icon:                      # 登录页图标/favicon 路径，留空不上传
+
 postgres:
   database: zitadel
   admin_user: postgres
   user: zitadel
 ```
 
-`secrets.env` 存放 `ZITADEL_MASTERKEY`、`ZITADEL_SESSION_COOKIE_SECRET`、数据库密码、初始管理员密码、Console BFF 机密，以及跨设备运行 HonLader-login 时所需的 `ZITADEL_LOGIN_CLIENT_PAT`。多机部署时按角色分别配置，只向各节点提供所需的机密。
+`secrets.env` 存放 `ZITADEL_MASTERKEY`、`ZITADEL_SESSION_COOKIE_SECRET`、数据库密码、初始管理员密码（`ZITADEL_LOCAL_ADMIN_PASSWORD`，默认 `Admin123!Local`）、Console BFF 机密，以及跨设备运行 HonLader-login 时所需的 `ZITADEL_LOGIN_CLIENT_PAT`。多机部署时按角色分别配置，只向各节点提供所需的机密。
+
+品牌化在首次初始化时写入实例名、组织名、管理员账号与登录页配色；运行时下发 Logo/图标并把实例默认邮件文案中的 ZITADEL 字样替换为 `brand.name`。已初始化的实例如需改名，可删除数据目录重新初始化。
 
 ## 统一入口（Caddy）
 
