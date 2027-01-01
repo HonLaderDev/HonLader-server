@@ -25,7 +25,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 ACTIONS = frozenset({"stack_status", "stack_logs", "stack_restart", "stack_stop"})
-SERVICES = ("postgres", "redis", "zitadel", "login", "console-bff", "mcp", "ops", "proxy")
+SERVICES = ("postgres", "redis", "zitadel", "login", "console-bff", "mcp", "ops", "proxy", "web")
 MAX_BODY = 4096
 MAX_LOG_BYTES = 64 * 1024
 REDACT = re.compile(
@@ -86,7 +86,8 @@ class OpsAgent:
             domain = self.cfg.get("HONLADER_DOMAIN", "localhost")
             default_port = (scheme == "http" and ext_port == "80") or (scheme == "https" and ext_port == "443")
             entry = f"{scheme}://{domain}" + ("" if default_port else f":{ext_port}")
-            services["proxy"]["ready"] = http_ok(f"{entry}/api/v1/health")
+            probe = f"{entry}/ui/console" if self.roles.get("web") else f"{entry}/api/v1/health"
+            services["proxy"]["ready"] = http_ok(probe)
         return {"status": "ok", "services": services}
 
     def logs(self, service: str, lines: int) -> dict:

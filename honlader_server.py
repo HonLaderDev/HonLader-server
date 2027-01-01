@@ -59,6 +59,7 @@ CONFIG_KEYS = {
     "roles.ops": "HONLADER_ROLE_OPS",
     "roles.mcp": "HONLADER_ROLE_MCP",
     "roles.proxy": "HONLADER_ROLE_PROXY",
+    "roles.web": "HONLADER_ROLE_WEB",
     "endpoints.postgres_host": "HONLADER_PG_HOST",
     "endpoints.postgres_port": "HONLADER_PG_PORT_REMOTE",
     "endpoints.redis_host": "HONLADER_REDIS_HOST",
@@ -90,6 +91,10 @@ CONFIG_KEYS = {
     "mcp.allowed_origins": "CONSOLE_MCP_ALLOWED_ORIGINS",
     "mcp.authorization_issuer": "HONLADER_MCP_AUTHORIZATION_ISSUER",
     "mcp.service_identity_ref": "HONLADER_MCP_SERVICE_IDENTITY_REF",
+    "web.url": "HONLADER_WEB_URL",
+    "web.api_base_url": "HONLADER_WEB_API_BASE_URL",
+    "web.origins": "HONLADER_WEB_ORIGINS",
+    "web.cookie_samesite": "HONLADER_WEB_COOKIE_SAMESITE",
     "postgres.database": "ZITADEL_DATABASE_POSTGRES_DATABASE",
     "postgres.admin_user": "ZITADEL_DATABASE_POSTGRES_ADMIN_USERNAME",
     "postgres.user": "ZITADEL_DATABASE_POSTGRES_USER_USERNAME",
@@ -116,6 +121,7 @@ roles:
   ops: false                # 本机受控运维组件（仅回环地址，供 MCP 运维工具调度）
   mcp: false                # 本机托管远程 MCP 进程（仅 MCP 节点可单独开启）
   proxy: true               # 本机 Caddy 统一入口（所有 HTTP 服务通过一个端口对外）
+  web: false                # 本机独立托管 Console Web 静态站点（需同时开启 proxy）
 
 # 远端地址：对应角色设为 false 时必须填写（各设备使用同一份 config.yaml 与 secrets.env）
 endpoints:
@@ -160,6 +166,14 @@ mcp:
   allowed_origins:              # 逗号分隔的浏览器 Origin 白名单
   authorization_issuer:         # 授权服务 issuer，默认使用 network.domain + external_port
   service_identity_ref:         # 服务身份凭据引用说明；真实密钥只放 secrets.env
+
+# 独立 Web：web.url 留空表示 Web 由 BFF 同源托管；填写后 Web 与 BFF 分离，浏览器跨域调用 BFF
+# 跨设备部署示例：A 机 proxy+console_bff+mcp（8080），B 机 web+login（3001）
+web:
+  url:                          # 独立 Web 对外地址，例 http://localhost:3001
+  api_base_url:                 # 浏览器调用 BFF 的地址，例 http://localhost:8080；留空同 BFF 对外地址
+  origins:                      # 允许跨域访问 BFF 的 Origin 白名单，逗号分隔；留空由 web.url 推导
+  cookie_samesite: lax          # lax / none；跨站 HTTPS 需 none（自动开启 Secure Cookie）
 
 # PostgreSQL：数据固定存放在 <数据目录>/data/pg，账号密码见 secrets.env
 postgres:
@@ -347,7 +361,7 @@ def ensure_caddy(rt: "Runtime") -> Path:
 
 
 def write_caddyfile(rt: "Runtime") -> Path:
-    """按当前配置生成单端口 Caddyfile；Host 头原样透传，/mcp 支持流式响应。"""
+    """按当前配置生成单端口 Caddyfile；Host 头原样透传，/mcp 支持流式响应，独立 Web 由 Caddy 静态托管。"""
     e = rt.env
     scheme = e["HONLADER_EXTERNAL_SCHEME"]
     domain = e["HONLADER_DOMAIN"]
@@ -374,7 +388,14 @@ def write_caddyfile(rt: "Runtime") -> Path:
     bff_up = upstream("console_bff", f"{bind}:{bff_port}", e.get("HONLADER_CONSOLE_BFF_URL", ""))
     mcp_up = upstream("mcp", f"{e['HONLADER_MCP_HOST']}:{e['HONLADER_MCP_PORT']}",
                       e.get("HONLADER_MCP_URL", "")) if e.get("CONSOLE_MCP_PUBLIC_URL", "") else ""
-    if not bff_up:
+    web_static = rt.roles.get("web", False)
+    if web_static:
+        web_dist = Path(e["CONSOLE_WEB_DIST"]) / "current"
+        if not (web_dist / "index.html").is_file():
+            raise RuntimeError(f"roles.web 开启时缺少前端发布目录 {web_dist}/index.html")
+        if not rt.roles["proxy"]:
+            raise RuntimeError("roles.web 需要同时开启 roles.proxy（由 Caddy 静态托管 Web）")
+    elif not bff_up:
         raise RuntimeError("roles.proxy 开启时必须在本机运行 console_bff 或配置 endpoints.console_bff_url")
 
     lines = ["{", "    admin off", "}", "", site + " {"]
@@ -398,15 +419,44 @@ def write_caddyfile(rt: "Runtime") -> Path:
             "        }",
             "    }",
         ]
-    lines += [
-        "    handle {",
-        f"        reverse_proxy {bff_up} {{",
-        "            flush_interval -1",
-        "        }",
-        "    }",
-        "}",
-    ]
+    if web_static:
+        lines += [
+            "    @webconfig path /ui/console/runtime-config.js",
+            "    handle @webconfig {",
+            f"        root * {rt.run_dir}",
+            "        rewrite * /runtime-config.js",
+            "        file_server",
+            "    }",
+            "    handle_path /ui/console/* {",
+            f"        root * {web_dist}",
+            "        try_files {path} {path}/index.html /index.html",
+            "        file_server",
+            "    }",
+            "    handle /ui/console {",
+            f"        root * {web_dist}",
+            "        rewrite * /index.html",
+            "        file_server",
+            "    }",
+        ]
+    if bff_up and (not web_static or rt.roles["console_bff"]):
+        lines += [
+            "    handle {",
+            f"        reverse_proxy {bff_up} {{",
+            "            flush_interval -1",
+            "        }",
+            "    }",
+        ]
+    elif web_static:
+        lines += ["    handle {", '        respond "Not found" 404', "    }"]
+    lines.append("}")
     rt.run_dir.mkdir(parents=True, exist_ok=True)
+    if web_static:
+        api_base = e.get("HONLADER_WEB_API_BASE", "") if e.get("HONLADER_WEB_URL") else ""
+        config_js = (
+            f"window.__CONSOLE_API_BASE__ = {json.dumps(api_base)};\n"
+            if api_base else "// same-origin API\n"
+        )
+        (rt.run_dir / "runtime-config.js").write_text(config_js, encoding="utf-8")
     out = rt.run_dir / "Caddyfile"
     out.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return out
@@ -497,6 +547,7 @@ class Runtime:
         self.roles["ops"] = cfg.get("HONLADER_ROLE_OPS", "false").lower() == "true"
         self.roles["mcp"] = cfg.get("HONLADER_ROLE_MCP", "false").lower() == "true"
         self.roles["proxy"] = cfg.get("HONLADER_ROLE_PROXY", "true").lower() == "true"
+        self.roles["web"] = cfg.get("HONLADER_ROLE_WEB", "false").lower() == "true"
 
         domain = cfg.get("HONLADER_DOMAIN", "localhost")
         bind = cfg.get("HONLADER_LOCAL_BIND", "127.0.0.1")
@@ -511,6 +562,9 @@ class Runtime:
         default_port = (scheme == "http" and ext_port == "80") or (scheme == "https" and ext_port == "443")
         issuer = f"{scheme}://{domain}" + ("" if default_port else f":{ext_port}")
         canonical = domain if default_port else f"{domain}:{ext_port}"
+        # 独立 Web：web.url 留空表示与 BFF 同源；本机 roles.web 时自动推导为本机对外地址
+        web_url = (cfg.get("HONLADER_WEB_URL") or (
+            issuer if self.roles["web"] else "")).rstrip("/")
 
         # 远端地址解析：本机角色未开启时必须有对应远端配置
         pg_host = cfg.get("HONLADER_PG_HOST") or (bind if self.roles["postgres"] else "")
@@ -520,15 +574,28 @@ class Runtime:
         zitadel_api = cfg.get("HONLADER_ZITADEL_API_URL") or (
             f"http://{bind}:{zitadel_port}" if self.roles["zitadel"] else "")
         zitadel_ext = cfg.get("HONLADER_ZITADEL_EXTERNAL_URL") or issuer
-        login_base = cfg.get("HONLADER_LOGIN_BASE_URI") or f"{issuer}/ui/v2/login/"
-        login_base = login_base.rstrip("/") + "/"
+        login_base = cfg.get("HONLADER_LOGIN_BASE_URI") or (
+            f"{web_url}/ui/v2/login/" if self.roles["web"] and self.roles["login"]
+            else ("" if self.roles["web"] else f"{issuer}/ui/v2/login/"))
+        login_base = (login_base.rstrip("/") + "/") if login_base else ""
         bff_url = cfg.get("HONLADER_CONSOLE_BFF_URL") or zitadel_ext
 
+        web_api_base = (cfg.get("HONLADER_WEB_API_BASE_URL") or bff_url).rstrip("/")
+        web_origins = cfg.get("HONLADER_WEB_ORIGINS", "")
+        if not web_origins and web_url:
+            parsed = urllib.request.urlparse(web_url)
+            web_origins = f"{parsed.scheme}://{parsed.netloc}"
+        cookie_samesite = cfg.get("HONLADER_WEB_COOKIE_SAMESITE", "lax").lower()
+        if cookie_samesite not in ("lax", "none"):
+            raise RuntimeError("web.cookie_samesite 只能是 lax 或 none")
+
         mcp_only = self.roles["mcp"] and not any(
-            self.roles[k] for k in ("postgres", "redis", "zitadel", "login", "console_bff"))
+            self.roles[k] for k in ("postgres", "redis", "zitadel", "login", "console_bff", "web"))
         login_only = self.roles["login"] and not any(
-            self.roles[k] for k in ("postgres", "redis", "zitadel", "console_bff", "mcp", "ops"))
+            self.roles[k] for k in ("postgres", "redis", "zitadel", "console_bff", "mcp", "ops", "web"))
         proxy_only = self.roles["proxy"] and not any(
+            self.roles[k] for k in ("postgres", "redis", "zitadel", "login", "console_bff", "mcp", "ops", "web"))
+        web_only = self.roles["web"] and not any(
             self.roles[k] for k in ("postgres", "redis", "zitadel", "login", "console_bff", "mcp", "ops"))
         if login_only:
             required = {"endpoints.zitadel_api_url": zitadel_api}
@@ -537,6 +604,8 @@ class Runtime:
                 "endpoints.console_bff_url": cfg.get("HONLADER_CONSOLE_BFF_URL", ""),
                 "endpoints.zitadel_external_url": cfg.get("HONLADER_ZITADEL_EXTERNAL_URL", ""),
             }
+        elif web_only:
+            required = {"endpoints.console_bff_url": cfg.get("HONLADER_CONSOLE_BFF_URL", "")}
         elif mcp_only:
             required = {
                 "endpoints.zitadel_external_url": zitadel_ext,
@@ -622,6 +691,13 @@ class Runtime:
             "CONSOLE_MCP_ALLOWED_ORIGINS": cfg.get("CONSOLE_MCP_ALLOWED_ORIGINS") or (
                 issuer if mcp_public else ""),
             "CONSOLE_MCP_REMOTE_ENABLED": "true" if mcp_public else "false",
+            "CONSOLE_WEB_URL": web_url,
+            "CONSOLE_WEB_ORIGINS": web_origins,
+            "CONSOLE_COOKIE_SAMESITE": cookie_samesite,
+            "CONSOLE_SECURE_COOKIE": "true" if (scheme == "https" or cookie_samesite == "none")
+            else env.get("CONSOLE_SECURE_COOKIE", "false"),
+            "HONLADER_WEB_URL": web_url,
+            "HONLADER_WEB_API_BASE": web_api_base,
         })
         if self.roles["ops"]:
             env["CONSOLE_MCP_OPS_URL"] = f"http://{bind}:{cfg.get('HONLADER_OPS_PORT', '9091')}"
@@ -833,12 +909,14 @@ class Runtime:
         e = self.env
         print(f"数据目录: {self.root}")
         print("本机角色: " + (", ".join(k for k, v in self.roles.items() if v) or "无"))
-        print(f"PostgreSQL {e['HONLADER_PG_HOST']}:{e['HONLADER_PG_PORT']}: "
-              f"{'OK' if tcp_ok(e['HONLADER_PG_HOST'], int(e['HONLADER_PG_PORT'])) else 'DOWN'}")
-        print(f"Redis {e['HONLADER_REDIS_HOST']}:{e['HONLADER_REDIS_PORT']}: "
-              f"{'OK' if tcp_ok(e['HONLADER_REDIS_HOST'], int(e['HONLADER_REDIS_PORT'])) else 'DOWN'}")
-        print(f"ZITADEL API {e['HONLADER_ZITADEL_API_URL']}: "
-              f"{'OK' if http_ok(e['HONLADER_ZITADEL_API_URL'] + '/debug/ready') else 'DOWN'}")
+        def probe(name: str, target: str, ok: bool) -> None:
+            print(f"{name} {target}: {'OK' if ok else 'DOWN'}" if target else f"{name}: 未配置")
+        probe("PostgreSQL", f"{e['HONLADER_PG_HOST']}:{e['HONLADER_PG_PORT']}" if e['HONLADER_PG_HOST'] else "",
+              tcp_ok(e['HONLADER_PG_HOST'], int(e['HONLADER_PG_PORT'])) if e['HONLADER_PG_HOST'] else False)
+        probe("Redis", f"{e['HONLADER_REDIS_HOST']}:{e['HONLADER_REDIS_PORT']}" if e['HONLADER_REDIS_HOST'] else "",
+              tcp_ok(e['HONLADER_REDIS_HOST'], int(e['HONLADER_REDIS_PORT'])) if e['HONLADER_REDIS_HOST'] else False)
+        probe("ZITADEL API", e['HONLADER_ZITADEL_API_URL'],
+              http_ok(e['HONLADER_ZITADEL_API_URL'] + '/debug/ready') if e['HONLADER_ZITADEL_API_URL'] else False)
         scheme = e.get("HONLADER_EXTERNAL_SCHEME", "http")
         ext = e['HONLADER_EXTERNAL_PORT']
         default_port = (scheme == "http" and ext == "80") or (scheme == "https" and ext == "443")
@@ -857,9 +935,11 @@ class Runtime:
                   f"{'OK' if tcp_ok(e['HONLADER_MCP_HOST'], int(e['HONLADER_MCP_PORT'])) else 'DOWN'}")
             print(f"MCP 公开地址: {e.get('CONSOLE_MCP_PUBLIC_URL', '')}")
         if self.roles.get("proxy"):
-            probe = f"{entry}/api/v1/health" if scheme == "http" else f"{entry}/api/v1/health"
+            probe = f"{entry}/ui/console" if self.roles.get("web") else f"{entry}/api/v1/health"
             healthy = http_ok(probe, insecure=(scheme == "https"))
             print(f"统一入口 (Caddy) {entry}: {'OK' if healthy else 'DOWN'}")
+            if self.roles.get("web"):
+                print(f"独立 Web API 基地址: {e.get('HONLADER_WEB_API_BASE', '')}")
         else:
             print(f"统一入口 (Caddy): 未启用（roles.proxy: false）")
         if not self.roles["zitadel"] and not self.roles["console_bff"]:
@@ -1045,8 +1125,10 @@ def supervisor(rt: Runtime) -> None:
     login_release = rt.login_release() if roles["login"] else None
     if login_release is not None:
         rt.login_env()  # Fail before launching any dependencies.
-    active = [name for name in ("postgres", "redis", "zitadel", "login", "console-bff", "ops", "mcp", "proxy")
+    active = [name for name in ("postgres", "redis", "zitadel", "login", "console-bff", "ops", "mcp", "proxy", "web")
               if roles.get(name.replace("-", "_"), False)]
+    if roles["web"] and not roles["proxy"]:
+        raise RuntimeError("roles.web 需要同时开启 roles.proxy（由 Caddy 静态托管 Web）")
     log("本机启动: " + ", ".join(active))
 
     # 仅本机运行 PostgreSQL 时需要 SysVIPC 兼容层
@@ -1222,7 +1304,7 @@ def supervisor(rt: Runtime) -> None:
                        lambda: tcp_ok(e["HONLADER_REDIS_HOST"], int(e["HONLADER_REDIS_PORT"])), 60, abort=restart_event)
 
     def wait_remote_zitadel() -> None:
-        if not roles["zitadel"]:
+        if not roles["zitadel"] and e["HONLADER_ZITADEL_API_URL"]:
             wait_until(f"远端 ZITADEL {e['HONLADER_ZITADEL_API_URL']}",
                        lambda: http_ok(e["HONLADER_ZITADEL_API_URL"] + "/debug/ready"), 120, abort=restart_event)
 
@@ -1299,8 +1381,9 @@ def supervisor(rt: Runtime) -> None:
             entry = f"{scheme}://{e['HONLADER_DOMAIN']}" + ("" if default_port else f":{ext}")
             log(f"启动统一入口 Caddy {entry}")
             builders["proxy"]().start()
+            probe = f"{entry}/ui/console" if roles["web"] else f"{entry}/api/v1/health"
             wait_until("统一入口 Caddy", lambda: http_ok(
-                f"{entry}/api/v1/health", insecure=(scheme == "https")), 60, abort=restart_event)
+                probe, insecure=(scheme == "https")), 60, abort=restart_event)
 
         log(f"HonLader 本机服务就绪: {', '.join(active)}")
         log(f"数据目录: {rt.root}")

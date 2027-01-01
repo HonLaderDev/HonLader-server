@@ -8,6 +8,8 @@ HonLader 本地/分布式运行器：一个 Python 文件管理 PostgreSQL、Red
 
 **单端口入口**：`roles.proxy: true` 时由 Caddy 把 Console、登录页、ZITADEL 协议与远程 MCP 统一到一个端口，其余 HTTP 服务只绑定 `network.local_bind`。本地用 HTTP，公网只需把 `external_scheme` 改为 `https` 即可启用自动证书。
 
+**独立 Web**：`roles.web: true` 让 Caddy 在该节点静态托管 `HonLader-console-web/dist/current`，浏览器通过 `web.api_base_url` 跨域调用另一台机器上的 Console BFF；Web 与 BFF 可完全分离部署。
+
 ## 登录 UI
 
 启用本机 login 角色时，只加载 [HonLader-login](https://github.com/HonLaderDev/HonLader-login) 的独立 Node 发布版。在 HonLader-server 目录执行以下准备工作，已有源码时跳过 clone。
@@ -69,6 +71,7 @@ roles:
   ops: false
   mcp: false
   proxy: true
+  web: false             # 本机独立托管 Console Web（需同时开启 proxy）
 
 # 角色为 false 时必须填写对应远端地址
 endpoints:
@@ -105,7 +108,14 @@ paths:
   caddy_binary:               # 默认 <数据目录>/bin/caddy，缺失时下载官方静态二进制
 
 mcp:
-  public_url:                 # 留空时 http 模式不启用远程 OAuth；https 模式自动推导为 <issuer>/mcp
+  public_url:                 # 留空自动推导为 <issuer>/mcp（本地 HTTP 与公网 HTTPS 均走 Caddy）
+
+# 独立 Web：web.url 留空表示 Web 由 BFF 同源托管；填写后 Web 与 BFF 分离，浏览器跨域调用 BFF
+web:
+  url:                        # 独立 Web 对外地址，例 http://localhost:3001
+  api_base_url:               # 浏览器调用 BFF 的地址，例 http://localhost:8080；留空同 BFF 对外地址
+  origins:                    # 允许跨域访问 BFF 的 Origin 白名单，逗号分隔；留空由 web.url 推导
+  cookie_samesite: lax        # lax / none；跨站 HTTPS 需 none（自动开启 Secure Cookie）
 
 postgres:
   database: zitadel
@@ -123,11 +133,13 @@ postgres:
 | --- | --- | --- |
 | `/ui/v2/login*` | HonLader-login | 保留 `/ui/v2/login` 前缀 |
 | `/mcp` | 远程 MCP | 仅在启用 `roles.mcp` 时注册 |
-| 其余路径 | Console BFF | 由 BFF 继续反代 ZITADEL 协议与管理 API |
+| `/ui/console/runtime-config.js` | 启动器生成 | 注入 `window.__CONSOLE_API_BASE__`，仅 `roles.web` 节点 |
+| `/ui/console*` | 静态 Web | 仅 `roles.web` 节点，托管 `dist/current` |
+| 其余路径 | Console BFF | 由 BFF 继续反代 ZITADEL 协议与管理 API；独立 Web 节点返回 404 |
 
 受控运维组件 `127.0.0.1:9091` 不挂到公网入口，只由 BFF 调度。Caddy 按 `paths.caddy_binary` → 系统 `PATH` → 官方静态二进制自动下载的顺序定位；本地证书与配置写入 `data/caddy-home`，不污染系统目录。
 
-- **本地 HTTP**：`external_scheme: http`、`external_port: 8080`，issuer 保持 `http://localhost:8080`，不启用远程 MCP OAuth。
+- **本地 HTTP**：`external_scheme: http`、`external_port: 8080`，issuer 保持 `http://localhost:8080`，MCP 走 `http://localhost:8080/mcp`。
 - **公网 HTTPS**：`external_scheme: https`、`domain: auth.example.com`、`external_port: 443`，Caddy 自动申请证书；issuer、`CONSOLE_MCP_BASE_URL`、`CONSOLE_MCP_PUBLIC_URL` 与 Origin 白名单统一推导。本地 HTTPS 测试（如 `localhost:8443`）使用 `tls internal` 自签证书。
 
 切换 HTTP/HTTPS 会改变 OIDC issuer，已建立的 MCP 授权连接需要重新授权。
@@ -143,8 +155,39 @@ postgres:
 | C | `login` | `zitadel_api_url`，并在 secrets.env 填 `ZITADEL_LOGIN_CLIENT_PAT` |
 | D | `console_bff` | `postgres_host`、`redis_host`、`zitadel_api_url` |
 | E | `proxy` | `console_bff_url`、`login_base_uri`、`mcp_url`（按需要转发的目标填写） |
+| F | `web`、`proxy` | `console_bff_url`；设置 `web.url` 与 `web.api_base_url` |
 
 启动前会等待所需远端依赖就绪；`--status` 会显示本机角色与各远端端点状态。
+
+### Web 与 BFF 分离（两个对外端口）
+
+典型部署：A 机跑 `proxy + console_bff + mcp`（对外 `8080`），B 机跑 `web + login`（对外 `3001`）。两份配置共用 `web` 段：
+
+```yaml
+# A 机（Console BFF 节点）
+roles: { console_bff: true, proxy: true, mcp: true, /* 其余按实际 */ }
+network: { domain: localhost, external_scheme: http, external_port: 8080 }
+web:
+  url: http://localhost:3001       # 指向 B 机 Web 地址
+  api_base_url: http://localhost:8080
+  cookie_samesite: lax             # 跨站 HTTPS 域名时改为 none（自动启用 Secure Cookie）
+```
+
+```yaml
+# B 机（Web + Login 节点）
+roles: { web: true, login: true, proxy: true, /* 其余 false */ }
+network: { domain: localhost, external_scheme: http, external_port: 3001 }
+endpoints:
+  console_bff_url: http://localhost:8080
+  zitadel_api_url: http://<A机>:8081
+web:
+  url: http://localhost:3001
+  api_base_url: http://localhost:8080
+```
+
+B 机的 Caddy 在 `<数据目录>/data/run/runtime-config.js` 写入 `window.__CONSOLE_API_BASE__`，前端 `index.html` 在加载脚本前引入 `/ui/console/runtime-config.js`，因此同一份 `dist/current` 发布包可按节点配置指向不同 BFF，无需重新构建。A 机 BFF 收到 `CONSOLE_WEB_URL` / `CONSOLE_WEB_ORIGINS` 后，登录回跳、登出页面与 MCP 审批链接都指向 Web 节点，并对白名单 Origin 开放带凭据的 CORS。
+
+跨站 HTTPS（Web 与 BFF 不同注册域名）必须设置 `web.cookie_samesite: none`，启动器会同时打开 `CONSOLE_SECURE_COOKIE=true`。
 
 ## 运维命令
 
