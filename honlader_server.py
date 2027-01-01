@@ -49,6 +49,19 @@ REPO = Path(__file__).resolve().parent
 # config.yaml 字段 -> 内部键名 / config.yaml key -> internal key
 CONFIG_KEYS = {
     "stack.name": "HONLADER_STACK",
+    "roles.postgres": "HONLADER_ROLE_POSTGRES",
+    "roles.redis": "HONLADER_ROLE_REDIS",
+    "roles.zitadel": "HONLADER_ROLE_ZITADEL",
+    "roles.login": "HONLADER_ROLE_LOGIN",
+    "roles.console_bff": "HONLADER_ROLE_CONSOLE_BFF",
+    "endpoints.postgres_host": "HONLADER_PG_HOST",
+    "endpoints.postgres_port": "HONLADER_PG_PORT_REMOTE",
+    "endpoints.redis_host": "HONLADER_REDIS_HOST",
+    "endpoints.redis_port": "HONLADER_REDIS_PORT_REMOTE",
+    "endpoints.zitadel_api_url": "HONLADER_ZITADEL_API_URL",
+    "endpoints.zitadel_external_url": "HONLADER_ZITADEL_EXTERNAL_URL",
+    "endpoints.login_base_uri": "HONLADER_LOGIN_BASE_URI",
+    "endpoints.console_bff_url": "HONLADER_CONSOLE_BFF_URL",
     "network.domain": "HONLADER_DOMAIN",
     "network.external_port": "HONLADER_EXTERNAL_PORT",
     "network.zitadel_port": "ZITADEL_PORT",
@@ -74,6 +87,26 @@ CONFIG_TEMPLATE = """# =========================================================
 # 实例标识：多实例并存时用于区分 Redis 键前缀等
 stack:
   name: main
+
+# 本机承担的角色：true=本机运行该服务，false=不启动、连接 endpoints 中的远端地址
+# 拆分部署示例：A 机只开 zitadel；B 机开 postgres+redis；C 机开 login；D 机开 console_bff
+roles:
+  postgres: true            # 本机 PostgreSQL
+  redis: true               # 本机 Redis
+  zitadel: true             # 本机 ZITADEL
+  login: true               # 本机 Login V2
+  console_bff: true         # 本机 Console BFF
+
+# 远端地址：对应角色设为 false 时必须填写（各设备使用同一份 config.yaml 与 secrets.env）
+endpoints:
+  postgres_host:            # 远端 PostgreSQL 主机，例 10.0.0.2
+  postgres_port:            # 远端 PostgreSQL 端口，留空同 network.postgres_port
+  redis_host:               # 远端 Redis 主机，例 10.0.0.2
+  redis_port:               # 远端 Redis 端口，留空同 network.redis_port
+  zitadel_api_url:          # ZITADEL 内网 API，例 http://10.0.0.1:8081
+  zitadel_external_url:     # ZITADEL 对外 issuer，例 http://10.0.0.1:8080
+  login_base_uri:           # Login V2 基地址，例 http://10.0.0.3:3000/ui/v2/login/
+  console_bff_url:          # Console BFF 对外地址，例 http://10.0.0.4:8080
 
 # 网络与端口：同机启动多个实例时，每个实例必须使用不同端口
 network:
@@ -117,6 +150,9 @@ ZITADEL_DATABASE_POSTGRES_USER_PASSWORD=zitadel
 # 初始 Console 管理员密码（zitadel-admin@zitadel.<domain>）
 ZITADEL_LOCAL_ADMIN_PASSWORD=Admin123!Local
 
+# Login V2 跨设备运行时可填入 ZITADEL 生成的 login-client.pat（留空则读取本机 data/login-client.pat）
+ZITADEL_LOGIN_CLIENT_PAT=
+
 # Console BFF 服务端机密（由 setup-zitadel.sh 写入，禁止下发浏览器）
 CONSOLE_CLIENT_ID=
 CONSOLE_CLIENT_SECRET=
@@ -152,7 +188,9 @@ def parse_config(path: Path) -> dict[str, str]:
         key, value = line.split(":", 1)
         key, value = key.strip(), value.strip()
         if not value:
-            section = key
+            # 仅顶层键作为 section；带行尾注释的空值配置项不改变 section
+            if not raw.startswith((" ", "\t")):
+                section = key
             continue
         if value.startswith("[") and value.endswith("]"):
             items = [i.strip().strip("\"'") for i in value[1:-1].split(",") if i.strip()]
@@ -296,6 +334,7 @@ class Runtime:
         self.redis_data = self.data / "redis"
         self.login_dir = self.root / "login"
         self.cfg: dict[str, str] = {}
+        self.roles: dict[str, bool] = {}
         self.secrets: dict[str, str] = {}
         self.env: dict[str, str] = {}
         self.pgbin: tuple[Path, Path, Path] | None = None
@@ -306,19 +345,42 @@ class Runtime:
             raise RuntimeError(f"缺少 {self.config_file}，先运行 --bootstrap-only")
         self.cfg = parse_config(self.config_file)
         self.secrets = parse_secrets(self.secrets_file) if self.secrets_file.is_file() else {}
-        domain = self.cfg.get("HONLADER_DOMAIN", "localhost")
-        bind = self.cfg.get("HONLADER_LOCAL_BIND", "localhost")
-        ext_port = self.cfg.get("HONLADER_EXTERNAL_PORT", "8080")
-        zitadel_port = self.cfg.get("ZITADEL_PORT", "8081")
-        login_port = self.cfg.get("HONLADER_LOGIN_PORT", "3000")
-        pg_port = self.cfg.get("HONLADER_PG_PORT", "5432")
-        redis_port = self.cfg.get("HONLADER_REDIS_PORT", "6379")
-        stack = self.cfg.get("HONLADER_STACK", "main")
-        login_base = f"http://{domain}:{login_port}/ui/v2/login/"
-        issuer = f"http://{domain}:{ext_port}"
+        cfg = self.cfg
+        self.roles = {name: cfg.get(f"HONLADER_ROLE_{name.upper()}", "true").lower() == "true"
+                      for name in ("postgres", "redis", "zitadel", "login", "console_bff")}
 
+        domain = cfg.get("HONLADER_DOMAIN", "localhost")
+        bind = cfg.get("HONLADER_LOCAL_BIND", "localhost")
+        ext_port = cfg.get("HONLADER_EXTERNAL_PORT", "8080")
+        zitadel_port = cfg.get("ZITADEL_PORT", "8081")
+        login_port = cfg.get("HONLADER_LOGIN_PORT", "3000")
+        pg_port = cfg.get("HONLADER_PG_PORT", "5432")
+        redis_port = cfg.get("HONLADER_REDIS_PORT", "6379")
+        stack = cfg.get("HONLADER_STACK", "main")
+
+        # 远端地址解析：本机角色未开启时必须有对应远端配置
+        pg_host = cfg.get("HONLADER_PG_HOST") or (bind if self.roles["postgres"] else "")
+        pg_port = cfg.get("HONLADER_PG_PORT_REMOTE") or pg_port
+        redis_host = cfg.get("HONLADER_REDIS_HOST") or (bind if self.roles["redis"] else "")
+        redis_port = cfg.get("HONLADER_REDIS_PORT_REMOTE") or redis_port
+        zitadel_api = cfg.get("HONLADER_ZITADEL_API_URL") or (
+            f"http://{bind}:{zitadel_port}" if self.roles["zitadel"] else "")
+        zitadel_ext = cfg.get("HONLADER_ZITADEL_EXTERNAL_URL") or f"http://{domain}:{ext_port}"
+        login_base = cfg.get("HONLADER_LOGIN_BASE_URI") or f"http://{domain}:{login_port}/ui/v2/login/"
+        bff_url = cfg.get("HONLADER_CONSOLE_BFF_URL") or zitadel_ext
+
+        required = {
+            "endpoints.postgres_host": pg_host,
+            "endpoints.redis_host": redis_host,
+            "endpoints.zitadel_api_url": zitadel_api,
+        }
+        missing = [k for k, v in required.items() if not v]
+        if missing:
+            raise RuntimeError(f"以下角色未在本机运行，需在 config.yaml endpoints 中填写: {', '.join(missing)}")
+
+        issuer = zitadel_ext
         env = os.environ.copy()
-        env.update(self.cfg)
+        env.update(cfg)
         env.update(self.secrets)
         env.update({
             "HONLADER_DOMAIN": domain,
@@ -329,12 +391,18 @@ class Runtime:
             "HONLADER_PG_PORT": pg_port,
             "HONLADER_REDIS_PORT": redis_port,
             "HONLADER_STACK": stack,
-            "ZITADEL_DATABASE_POSTGRES_HOST": bind,
+            "HONLADER_PG_HOST": pg_host,
+            "HONLADER_REDIS_HOST": redis_host,
+            "HONLADER_ZITADEL_API_URL": zitadel_api,
+            "HONLADER_ZITADEL_EXTERNAL_URL": zitadel_ext,
+            "HONLADER_LOGIN_BASE_URI": login_base,
+            "HONLADER_CONSOLE_BFF_URL": bff_url,
+            "ZITADEL_DATABASE_POSTGRES_HOST": pg_host,
             "ZITADEL_DATABASE_POSTGRES_PORT": pg_port,
             "ZITADEL_DATABASE_POSTGRES_ADMIN_SSL_MODE": "disable",
             "ZITADEL_DATABASE_POSTGRES_USER_SSL_MODE": "disable",
             "LOGIN_BASE_URI": login_base,
-            "LOGIN_API_URL": f"http://{domain}:{zitadel_port}",
+            "LOGIN_API_URL": zitadel_api,
             "ZITADEL_EXTERNALDOMAIN": domain,
             "ZITADEL_EXTERNALPORT": ext_port,
             "ZITADEL_EXTERNALSECURE": "false",
@@ -359,26 +427,26 @@ class Runtime:
             "ZITADEL_SERVICE_USER_TOKEN_FILE": str(self.data / "login-client.pat"),
             "NODE_PATH": f"{self.login_dir / '.next' / 'node_modules'}:{self.login_dir / 'apps' / 'login' / 'node_modules'}",
             "CONSOLE_LISTEN_ADDR": f":{ext_port}",
-            "CONSOLE_ZITADEL_UPSTREAM": f"http://{domain}:{zitadel_port}",
+            "CONSOLE_ZITADEL_UPSTREAM": zitadel_api,
             "CONSOLE_CANONICAL_HOST": f"{domain}:{ext_port}",
             "CONSOLE_OIDC_ISSUER": issuer,
             "CONSOLE_REDIRECT_URI": f"{issuer}/ui/console/auth/callback",
             "CONSOLE_POST_LOGOUT_REDIRECT_URI": f"{issuer}/ui/console/signedout",
-            "CONSOLE_REDIS_ADDR": f"{bind}:{redis_port}",
+            "CONSOLE_REDIS_ADDR": f"{redis_host}:{redis_port}",
             "CONSOLE_REDIS_KEY_PREFIX": f"{stack}-console:",
         })
         env.setdefault("ZITADEL_LOCAL_ADMIN_PASSWORD", "Admin123!Local")
         env["CONSOLE_BFF_ROOT"] = str(self._resolve_path(
-            self.cfg.get("CONSOLE_BFF_ROOT"), REPO.parent / "HonLader-console-bff"))
+            cfg.get("CONSOLE_BFF_ROOT"), REPO.parent / "HonLader-console-bff"))
         env["CONSOLE_WEB_DIST"] = str(self._resolve_path(
-            self.cfg.get("CONSOLE_WEB_DIST"), REPO.parent / "HonLader-console-web" / "dist"))
+            cfg.get("CONSOLE_WEB_DIST"), REPO.parent / "HonLader-console-web" / "dist"))
         dsn = self.secrets.get("CONSOLE_POSTGRES_DSN", "")
         if dsn:
             import re
-            dsn = re.sub(r"@[^/]+:\d+/", f"@{bind}:{pg_port}/", dsn)
+            dsn = re.sub(r"@[^/]+:\d+/", f"@{pg_host}:{pg_port}/", dsn)
         else:
             pw = self.secrets.get("ZITADEL_DATABASE_POSTGRES_ADMIN_PASSWORD", "postgres")
-            dsn = f"postgres://postgres:{pw}@{bind}:{pg_port}/honlader_console?sslmode=disable"
+            dsn = f"postgres://postgres:{pw}@{pg_host}:{pg_port}/honlader_console?sslmode=disable"
         env["CONSOLE_POSTGRES_DSN"] = dsn
         env["CONSOLE_STATIC_ROOT"] = env["CONSOLE_WEB_DIST"]
         self.env = env
@@ -391,7 +459,7 @@ class Runtime:
         return p if p.is_absolute() else (REPO.parent / p).resolve()
 
     def _psql(self, database: str, sql: str, *, check: bool) -> str:
-        cmd = ["psql", "-h", self.env["HONLADER_LOCAL_BIND"], "-p", self.env["HONLADER_PG_PORT"],
+        cmd = ["psql", "-h", self.env["HONLADER_PG_HOST"], "-p", self.env["HONLADER_PG_PORT"],
                "-U", self.env.get("ZITADEL_DATABASE_POSTGRES_ADMIN_USERNAME", "postgres"),
                "-d", database, "-v", "ON_ERROR_STOP=1", "-tAc", sql]
         res = run(cmd, env=self.env, check=check, capture=True)
@@ -420,38 +488,42 @@ class Runtime:
                 cookie_secret=pysecrets.token_hex(32)))
             log(f"已生成敏感配置 {self.secrets_file}")
         self.load()
-        self.pgbin = find_pgbin()
         ensure_traversable(self.root)
+        log("本机角色: " + (", ".join(k for k, v in self.roles.items() if v) or "无"))
 
-        # 按需构建 SysVIPC 兼容层 / build memfd shim only when unsupported
-        if sysvipc_supported():
-            log("SysVIPC 支持，无需 memfd 兼容库")
-            self.shim = None
-        else:
-            self.shim = build_shim()
-            log(f"SysVIPC 不支持，使用 memfd 兼容库 {self.shim}")
+        # 仅本机运行 PostgreSQL 时才初始化 PGDATA 与 SysVIPC 兼容库
+        if self.roles["postgres"]:
+            self.pgbin = find_pgbin()
+            if sysvipc_supported():
+                log("SysVIPC 支持，无需 memfd 兼容库")
+                self.shim = None
+            else:
+                self.shim = build_shim()
+                log(f"SysVIPC 不支持，使用 memfd 兼容库 {self.shim}")
+            if not (self.pgdata / "PG_VERSION").is_file():
+                self.pgdata.mkdir(parents=True, exist_ok=True)
+                ensure_traversable(self.pgdata)
+                chown_postgres(self.pgdata)
+                cmd = [str(self.pgbin[0]), "-D", str(self.pgdata), "-U",
+                       self.env.get("ZITADEL_DATABASE_POSTGRES_ADMIN_USERNAME", "postgres"),
+                       "--auth-local=trust", "--auth-host=trust", "--encoding=UTF8"]
+                if self.shim:
+                    cmd = ["env", f"LD_PRELOAD={self.shim}"] + cmd
+                run(as_postgres(cmd), env=self.env)
+                log(f"已初始化 PGDATA {self.pgdata}")
 
-        if not (self.pgdata / "PG_VERSION").is_file():
-            self.pgdata.mkdir(parents=True, exist_ok=True)
-            ensure_traversable(self.pgdata)
-            chown_postgres(self.pgdata)
-            cmd = [str(self.pgbin[0]), "-D", str(self.pgdata), "-U",
-                   self.env.get("ZITADEL_DATABASE_POSTGRES_ADMIN_USERNAME", "postgres"),
-                   "--auth-local=trust", "--auth-host=trust", "--encoding=UTF8"]
-            if self.shim:
-                cmd = ["env", f"LD_PRELOAD={self.shim}"] + cmd
-            run(as_postgres(cmd), env=self.env)
-            log(f"已初始化 PGDATA {self.pgdata}")
+        # System API 密钥对：用于域名自动绑定，需在 ZITADEL 实例注册公钥
+        if self.roles["zitadel"]:
+            pem = self.data / "system-user-1.pem"
+            pub = self.data / "system-user-1.pub"
+            if not pem.is_file():
+                run(["openssl", "genrsa", "-traditional", "-out", str(pem), "2048"])
+                os.chmod(pem, 0o600)
+            if not pub.is_file():
+                run(["openssl", "rsa", "-in", str(pem), "-pubout", "-out", str(pub)])
 
-        pem = self.data / "system-user-1.pem"
-        pub = self.data / "system-user-1.pub"
-        if not pem.is_file():
-            run(["openssl", "genrsa", "-traditional", "-out", str(pem), "2048"])
-            os.chmod(pem, 0o600)
-        if not pub.is_file():
-            run(["openssl", "rsa", "-in", str(pem), "-pubout", "-out", str(pub)])
-
-        if not (self.login_dir / "server.mjs").is_file():
+        # 仅本机运行 Login V2 时才解压前端资源
+        if self.roles["login"] and not (self.login_dir / "server.mjs").is_file():
             archive = self.env.get("ZITADEL_LOGIN_ARCHIVE") or str(self.root / "zitadel-login.tar.gz")
             if not Path(archive).is_file():
                 raise RuntimeError(f"缺少 Login V2 压缩包：{archive}；请下载后放入数据目录或在 config.yaml 指定")
@@ -481,7 +553,7 @@ class Runtime:
         return f"{header}.{payload}.{sig}"
 
     def add_domain(self, domain: str) -> None:
-        base = f"http://{self.env['HONLADER_DOMAIN']}:{self.env['HONLADER_EXTERNAL_PORT']}"
+        base = self.env.get('HONLADER_CONSOLE_BFF_URL') or f"http://{self.env['HONLADER_DOMAIN']}:{self.env['HONLADER_EXTERNAL_PORT']}"
         instance_id = self.psql_query(self.env.get("ZITADEL_DATABASE_POSTGRES_DATABASE", "zitadel"),
                                 "SELECT id FROM projections.instances LIMIT 1")
         if not instance_id:
@@ -502,6 +574,9 @@ class Runtime:
 
     def bind_domains(self) -> None:
         """启动时按 config.yaml 绑定主域名与额外域名（幂等）。"""
+        if not (self.data / "system-user-1.pem").is_file():
+            log("未找到 System API 私钥，跳过域名自动绑定")
+            return
         domains = [self.env["HONLADER_DOMAIN"], *self.env.get("HONLADER_EXTRA_DOMAINS", "").split()]
         for domain in dict.fromkeys(domains):
             self.add_domain(domain)
@@ -524,20 +599,22 @@ class Runtime:
         log(f"已重置 zitadel-admin@zitadel.{domain} 密码")
 
     def status(self) -> None:
-        domain = self.env["HONLADER_DOMAIN"]
-        ext = self.env["HONLADER_EXTERNAL_PORT"]
-        zitadel = self.env["ZITADEL_PORT"]
-        login = self.env["HONLADER_LOGIN_PORT"]
-        bind = self.env["HONLADER_LOCAL_BIND"]
-        pg = self.env["HONLADER_PG_PORT"]
-        redis = self.env["HONLADER_REDIS_PORT"]
+        e = self.env
         print(f"数据目录: {self.root}")
-        print(f"PostgreSQL :{pg}: {'OK' if tcp_ok(bind, int(pg)) else 'DOWN'}")
-        print(f"Redis :{redis}: {'OK' if tcp_ok(bind, int(redis)) else 'DOWN'}")
-        print(f"ZITADEL 内部 :{zitadel}: {'OK' if http_ok(f'http://{domain}:{zitadel}/debug/ready') else 'DOWN'}")
-        print(f"Console BFF :{ext}: {'OK' if http_ok(f'http://{domain}:{ext}/api/v1/health') else 'DOWN'}")
-        print(f"Login V2 :{login}: {'OK' if http_ok(f'http://{domain}:{login}/ui/v2/login/healthy') else 'DOWN'}")
-        for d in (domain, *self.env.get("HONLADER_EXTRA_DOMAINS", "").split()):
+        print("本机角色: " + (", ".join(k for k, v in self.roles.items() if v) or "无"))
+        print(f"PostgreSQL {e['HONLADER_PG_HOST']}:{e['HONLADER_PG_PORT']}: "
+              f"{'OK' if tcp_ok(e['HONLADER_PG_HOST'], int(e['HONLADER_PG_PORT'])) else 'DOWN'}")
+        print(f"Redis {e['HONLADER_REDIS_HOST']}:{e['HONLADER_REDIS_PORT']}: "
+              f"{'OK' if tcp_ok(e['HONLADER_REDIS_HOST'], int(e['HONLADER_REDIS_PORT'])) else 'DOWN'}")
+        print(f"ZITADEL API {e['HONLADER_ZITADEL_API_URL']}: "
+              f"{'OK' if http_ok(e['HONLADER_ZITADEL_API_URL'] + '/debug/ready') else 'DOWN'}")
+        print(f"Console BFF {e['HONLADER_CONSOLE_BFF_URL']}: "
+              f"{'OK' if http_ok(e['HONLADER_CONSOLE_BFF_URL'] + '/api/v1/health') else 'DOWN'}")
+        login_check = e['HONLADER_LOGIN_BASE_URI'].rstrip('/') + '/healthy'
+        print(f"Login V2 {e['HONLADER_LOGIN_BASE_URI']}: "
+              f"{'OK' if http_ok(login_check) else 'DOWN'}")
+        ext = e['HONLADER_EXTERNAL_PORT']
+        for d in (e['HONLADER_DOMAIN'], *e.get('HONLADER_EXTRA_DOMAINS', '').split()):
             print(f"Discovery ({d}): {'OK' if http_ok(f'http://{d}:{ext}/.well-known/openid-configuration') else 'DOWN'}")
 
 
@@ -596,23 +673,31 @@ def wait_until(label: str, check: Callable[[], bool], timeout: float) -> None:
 
 def supervisor(rt: Runtime) -> None:
     rt.load()
-    rt.pgbin = find_pgbin()
-    if sysvipc_supported():
-        log("SysVIPC 支持，无需 memfd 兼容库")
-        pg_compat_env: list[str] = []
-        pg_compat_opts: list[str] = []
-    else:
-        rt.shim = build_shim()
-        log(f"SysVIPC 不支持，使用 memfd 兼容库 {rt.shim}")
-        pg_compat_env = ["env", f"LD_PRELOAD={rt.shim}"]
-        pg_compat_opts = ["-c", "dynamic_shared_memory_type=mmap"]
+    roles = rt.roles
+    e = rt.env
+    active = [name for name in ("postgres", "redis", "zitadel", "login", "console-bff")
+              if roles.get(name.replace("-", "_"), False)]
+    log("本机启动: " + ", ".join(active))
+
+    # 仅本机运行 PostgreSQL 时需要 SysVIPC 兼容层
+    pg_compat_env: list[str] = []
+    pg_compat_opts: list[str] = []
+    if roles["postgres"]:
+        rt.pgbin = find_pgbin()
+        if sysvipc_supported():
+            log("SysVIPC 支持，无需 memfd 兼容库")
+        else:
+            rt.shim = build_shim()
+            log(f"SysVIPC 不支持，使用 memfd 兼容库 {rt.shim}")
+            pg_compat_env = ["env", f"LD_PRELOAD={rt.shim}"]
+            pg_compat_opts = ["-c", "dynamic_shared_memory_type=mmap"]
 
     lock = threading.Lock()
     services: dict[str, Service] = {}
     stop_event = threading.Event()
 
     def create(name: str, cmd: list[str], cwd: Path) -> Service:
-        svc = Service(name, cmd, cwd, rt.env,
+        svc = Service(name, cmd, cwd, e,
                       rt.logs / f"{name}.log", rt.run_dir / f"{name}.pid", lock)
         services[name] = svc
         return svc
@@ -620,12 +705,12 @@ def supervisor(rt: Runtime) -> None:
     def pg_cmd() -> list[str]:
         return as_postgres(
             pg_compat_env + [str(rt.pgbin[1]), "-D", str(rt.pgdata),
-                             "-p", rt.env["HONLADER_PG_PORT"], "-k", str(rt.run_dir),
-                             "-c", f"listen_addresses={rt.env['HONLADER_LOCAL_BIND']}"] + pg_compat_opts +
+                             "-p", e["HONLADER_PG_PORT"], "-k", str(rt.run_dir),
+                             "-c", f"listen_addresses={e['HONLADER_LOCAL_BIND']}"] + pg_compat_opts +
             ["-c", f"unix_socket_directories={rt.run_dir}"])
 
     def redis_cmd() -> list[str]:
-        return ["redis-server", "--bind", rt.env["HONLADER_LOCAL_BIND"], "--port", rt.env["HONLADER_REDIS_PORT"],
+        return ["redis-server", "--bind", e["HONLADER_LOCAL_BIND"], "--port", e["HONLADER_REDIS_PORT"],
                 "--dir", str(rt.redis_data), "--dbfilename", "dump.rdb",
                 "--pidfile", str(rt.run_dir / "redis-server.pid"),
                 "--logfile", str(rt.logs / "redis.log"),
@@ -639,7 +724,7 @@ def supervisor(rt: Runtime) -> None:
         return ["node", "server.mjs"]
 
     def bff_cmd() -> list[str]:
-        root = Path(rt.env["CONSOLE_BFF_ROOT"])
+        root = Path(e["CONSOLE_BFF_ROOT"])
         binary = root / "bin" / "console-bff"
         if not binary.is_file():
             run(["go", "build", "-o", "bin/console-bff", "./cmd/server"], cwd=root)
@@ -650,7 +735,7 @@ def supervisor(rt: Runtime) -> None:
         "redis": lambda: create("redis", redis_cmd(), rt.root),
         "zitadel": lambda: create("zitadel", zitadel_cmd(), rt.root),
         "login": lambda: create("login", login_cmd(), rt.login_dir),
-        "console-bff": lambda: create("console-bff", bff_cmd(), Path(rt.env["CONSOLE_BFF_ROOT"])),
+        "console-bff": lambda: create("console-bff", bff_cmd(), Path(e["CONSOLE_BFF_ROOT"])),
     }
 
     def shutdown() -> None:
@@ -665,66 +750,101 @@ def supervisor(rt: Runtime) -> None:
         for pid_file in rt.run_dir.glob("*.pid"):
             pid_file.unlink(missing_ok=True)
         (rt.run_dir / "launcher.pid").unlink(missing_ok=True)
-        log("HonLader 全栈已停止")
+        log("HonLader 服务已停止")
 
     def on_signal(signum, _frame):
         stop_event.set()
 
     signal.signal(signal.SIGTERM, on_signal)
     signal.signal(signal.SIGINT, on_signal)
-    ensure_traversable(rt.root)
-    chown_postgres(rt.run_dir)
+    rt.run_dir.mkdir(parents=True, exist_ok=True)
+    rt.logs.mkdir(parents=True, exist_ok=True)
+    if roles["postgres"]:
+        ensure_traversable(rt.root)
+        chown_postgres(rt.run_dir)
     (rt.run_dir / "launcher.pid").write_text(str(os.getpid()), encoding="utf-8")
     for pid_file in rt.run_dir.glob("*.pid"):
         pid_file.unlink(missing_ok=True)
 
+    def wait_remote_pg() -> None:
+        if not roles["postgres"]:
+            wait_until(f"远端 PostgreSQL {e['HONLADER_PG_HOST']}:{e['HONLADER_PG_PORT']}",
+                       lambda: tcp_ok(e["HONLADER_PG_HOST"], int(e["HONLADER_PG_PORT"])), 60)
+
+    def wait_remote_redis() -> None:
+        if not roles["redis"]:
+            wait_until(f"远端 Redis {e['HONLADER_REDIS_HOST']}:{e['HONLADER_REDIS_PORT']}",
+                       lambda: tcp_ok(e["HONLADER_REDIS_HOST"], int(e["HONLADER_REDIS_PORT"])), 60)
+
+    def wait_remote_zitadel() -> None:
+        if not roles["zitadel"]:
+            wait_until(f"远端 ZITADEL {e['HONLADER_ZITADEL_API_URL']}",
+                       lambda: http_ok(e["HONLADER_ZITADEL_API_URL"] + "/debug/ready"), 120)
+
     try:
-        log(f"启动 PostgreSQL {rt.env['HONLADER_LOCAL_BIND']}:{rt.env['HONLADER_PG_PORT']} ({rt.pgdata})")
-        builders["postgres"]().start()
-        wait_until("PostgreSQL", lambda: rt.psql_query("postgres", "SELECT 1") == "1", 30)
+        if roles["postgres"]:
+            log(f"启动 PostgreSQL {e['HONLADER_LOCAL_BIND']}:{e['HONLADER_PG_PORT']} ({rt.pgdata})")
+            builders["postgres"]().start()
+            wait_until("PostgreSQL", lambda: rt.psql_query("postgres", "SELECT 1") == "1", 30)
+            admin = e.get("ZITADEL_DATABASE_POSTGRES_ADMIN_USERNAME", "postgres")
+            admin_pw = rt.secrets.get("ZITADEL_DATABASE_POSTGRES_ADMIN_PASSWORD", "postgres")
+            rt.psql_exec("postgres", f"ALTER USER {admin} WITH PASSWORD '{admin_pw}';")
+            user = e.get("ZITADEL_DATABASE_POSTGRES_USER_USERNAME", "zitadel")
+            user_pw = rt.secrets.get("ZITADEL_DATABASE_POSTGRES_USER_PASSWORD", "zitadel")
+            if rt.psql_query("postgres", f"SELECT 1 FROM pg_roles WHERE rolname='{user}'") != "1":
+                rt.psql_exec("postgres", f"CREATE ROLE {user} LOGIN PASSWORD '{user_pw}';")
+            main_db = e.get("ZITADEL_DATABASE_POSTGRES_DATABASE", "zitadel")
+            for db in (main_db, "honlader_console", "honlader_app"):
+                if rt.psql_query("postgres", f"SELECT 1 FROM pg_database WHERE datname='{db}'") != "1":
+                    rt.psql_exec("postgres", f'CREATE DATABASE "{db}";')
+                    log(f"已创建数据库 {db}")
+            rt.psql_exec("postgres", f'GRANT ALL ON DATABASE "{main_db}" TO {user};')
+        else:
+            wait_remote_pg()
 
-        admin = rt.env.get("ZITADEL_DATABASE_POSTGRES_ADMIN_USERNAME", "postgres")
-        admin_pw = rt.secrets.get("ZITADEL_DATABASE_POSTGRES_ADMIN_PASSWORD", "postgres")
-        rt.psql_exec("postgres", f"ALTER USER {admin} WITH PASSWORD '{admin_pw}';")
-        user = rt.env.get("ZITADEL_DATABASE_POSTGRES_USER_USERNAME", "zitadel")
-        user_pw = rt.secrets.get("ZITADEL_DATABASE_POSTGRES_USER_PASSWORD", "zitadel")
-        if rt.psql_query("postgres", f"SELECT 1 FROM pg_roles WHERE rolname='{user}'") != "1":
-            rt.psql_exec("postgres", f"CREATE ROLE {user} LOGIN PASSWORD '{user_pw}';")
-        main_db = rt.env.get("ZITADEL_DATABASE_POSTGRES_DATABASE", "zitadel")
-        for db in (main_db, "honlader_console", "honlader_app"):
-            if rt.psql_query("postgres", f"SELECT 1 FROM pg_database WHERE datname='{db}'") != "1":
-                rt.psql_exec("postgres", f'CREATE DATABASE "{db}";')
-                log(f"已创建数据库 {db}")
-        rt.psql_exec("postgres", f'GRANT ALL ON DATABASE "{main_db}" TO {user};')
+        if roles["redis"]:
+            log(f"启动 Redis {e['HONLADER_LOCAL_BIND']}:{e['HONLADER_REDIS_PORT']}")
+            builders["redis"]().start()
+            wait_until("Redis", lambda: subprocess.run(
+                ["redis-cli", "-h", e["HONLADER_LOCAL_BIND"], "-p", e["HONLADER_REDIS_PORT"], "ping"],
+                capture_output=True, text=True).stdout.strip() == "PONG", 10)
+        else:
+            wait_remote_redis()
 
-        log(f"启动 Redis {rt.env['HONLADER_LOCAL_BIND']}:{rt.env['HONLADER_REDIS_PORT']}")
-        builders["redis"]().start()
-        wait_until("Redis", lambda: subprocess.run(
-            ["redis-cli", "-p", rt.env["HONLADER_REDIS_PORT"], "ping"],
-            capture_output=True, text=True).stdout.strip() == "PONG", 10)
+        if roles["zitadel"]:
+            wait_remote_pg()
+            log(f"启动 ZITADEL {e['HONLADER_DOMAIN']}:{e['ZITADEL_PORT']}")
+            builders["zitadel"]().start()
+            wait_until("ZITADEL", lambda: http_ok(
+                f"http://{e['HONLADER_LOCAL_BIND']}:{e['ZITADEL_PORT']}/debug/ready"), 240)
+        else:
+            wait_remote_zitadel()
 
-        log(f"启动 ZITADEL {rt.env['HONLADER_DOMAIN']}:{rt.env['ZITADEL_PORT']}")
-        builders["zitadel"]().start()
-        wait_until("ZITADEL", lambda: http_ok(
-            f"http://{rt.env['HONLADER_DOMAIN']}:{rt.env['ZITADEL_PORT']}/debug/ready"), 240)
+        if roles["login"]:
+            token_file = Path(e["ZITADEL_SERVICE_USER_TOKEN_FILE"])
+            if rt.secrets.get("ZITADEL_LOGIN_CLIENT_PAT"):
+                e["ZITADEL_SERVICE_USER_TOKEN"] = rt.secrets["ZITADEL_LOGIN_CLIENT_PAT"]
+            else:
+                wait_until("Login V2 token", token_file.is_file, 120)
+                e["ZITADEL_SERVICE_USER_TOKEN"] = token_file.read_text(encoding="utf-8").strip()
+            log(f"启动 Login V2 0.0.0.0:{e['HONLADER_LOGIN_PORT']}")
+            builders["login"]().start()
+            wait_until("Login V2", lambda: http_ok(
+                f"http://{e['HONLADER_LOCAL_BIND']}:{e['HONLADER_LOGIN_PORT']}/ui/v2/login/healthy"), 60)
 
-        # Login V2 需要读取 ZITADEL 生成的 login-client PAT 文件
-        token_file = Path(rt.env["ZITADEL_SERVICE_USER_TOKEN_FILE"])
-        wait_until("Login V2 token", token_file.is_file, 120)
-        rt.env["ZITADEL_SERVICE_USER_TOKEN"] = token_file.read_text(encoding="utf-8").strip()
-        log(f"启动 Login V2 0.0.0.0:{rt.env['HONLADER_LOGIN_PORT']}")
-        builders["login"]().start()
-        wait_until("Login V2", lambda: http_ok(
-            f"http://{rt.env['HONLADER_DOMAIN']}:{rt.env['HONLADER_LOGIN_PORT']}/ui/v2/login/healthy"), 60)
+        if roles["console_bff"]:
+            wait_remote_pg()
+            wait_remote_redis()
+            wait_remote_zitadel()
+            dist = Path(e["CONSOLE_WEB_DIST"])
+            if not (dist / "current" / "index.html").is_file():
+                raise RuntimeError(f"缺少前端发布目录 {dist}/current/index.html")
+            log(f"启动 Console BFF :{e['HONLADER_EXTERNAL_PORT']}")
+            builders["console-bff"]().start()
+            wait_until("Console BFF", lambda: http_ok(
+                f"http://{e['HONLADER_LOCAL_BIND']}:{e['HONLADER_EXTERNAL_PORT']}/api/v1/health"), 60)
 
-        dist = Path(rt.env["CONSOLE_WEB_DIST"])
-        if not (dist / "current" / "index.html").is_file():
-            raise RuntimeError(f"缺少前端发布目录 {dist}/current/index.html")
-        log(f"启动 Console BFF :{rt.env['HONLADER_EXTERNAL_PORT']}")
-        builders["console-bff"]().start()
-        wait_until("Console BFF", lambda: http_ok(
-            f"http://{rt.env['HONLADER_DOMAIN']}:{rt.env['HONLADER_EXTERNAL_PORT']}/api/v1/health"), 60)
-        log(f"HonLader 全栈就绪: http://{rt.env['HONLADER_DOMAIN']}:{rt.env['HONLADER_EXTERNAL_PORT']}/ui/console/")
+        log(f"HonLader 本机服务就绪: {', '.join(active)}")
         log(f"数据目录: {rt.root}")
         try:
             rt.bind_domains()
