@@ -1,5 +1,9 @@
 # HonLader-server
 
+<p align="center">
+  <img src="image.jpg" alt="HonLader" width="240" />
+</p>
+
 HonLader 本地/分布式运行器：一个 Python 文件管理 PostgreSQL、Redis、ZITADEL、Login V2、Console BFF 的初始化、启动、日志汇总与守护。不依赖 systemd、Docker 或 process-compose；可直接运行，也可由 [orckit](https://github.com/dominicbartl/orckit) 等进程管理器托管。
 
 ## 快速开始

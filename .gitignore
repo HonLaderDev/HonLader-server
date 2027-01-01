@@ -1,4 +1,5 @@
 /config/secrets.env
+/secrets.env
 /data/
 /login/
 /vendor/*.so
