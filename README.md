@@ -23,6 +23,14 @@ git clone https://github.com/HonLaderDev/HonLader-login.git ../HonLader-login
 
 公开地址 `endpoints.login_base_uri` 应包含 `/ui/v2/login/`，该前缀是登录协议页面路径。远端部署将这一前缀的全部请求交给 HonLader-login，并设置正确的身份 API 地址。仅承担 login 的机器可以关闭其他角色，无需设置数据库端点。只提供 Login Client 凭据、独立的会话签名材料和必要的运行配置。
 
+### 已有实例的登录版本
+
+启用 `roles.zitadel` 的节点在服务就绪并尝试绑定域名后，通过本机 ZITADEL 的 `/v2/features/instance` 读取登录配置。启动器会为整个实例启用 `loginV2.required`，将 `baseUri` 同步到公开登录地址。默认单机地址为 `http://localhost:8080/ui/v2/login/`。跨机器部署时，请在身份节点的 `endpoints.login_base_uri` 填写浏览器能访问的完整地址，并确保网关已转发登录路径。
+
+同步复用本机初始化时生成的 `data/admin.pat`，只通过回环地址访问身份服务。无需给登录节点或浏览器提供管理凭据。配置一致时跳过写入，有差异时仅提交 `loginV2` 并回读确认。同步失败时启动器会发出警告并继续运行，请检查身份节点上的凭据、域名和登录入口。
+
+验证时从 Console 重新发起登录，确认授权端点跳到 `/ui/v2/login/` 下的页面。已打开的旧登录流程不会自动迁移。
+
 ## 快速开始
 
 ```bash

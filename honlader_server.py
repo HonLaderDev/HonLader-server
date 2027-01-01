@@ -27,6 +27,7 @@ import argparse
 import base64
 import ctypes
 import glob
+import http.client
 import json
 import os
 import platform
@@ -888,6 +889,54 @@ class Runtime:
         for domain in dict.fromkeys(domains):
             self.add_domain(domain)
 
+    def _instance_features(self, body: dict | None = None) -> dict:
+        """仅直连本机身份服务，不将初始化凭据发送给公网入口或重定向目标。"""
+        token = (self.data / "admin.pat").read_text(encoding="utf-8").strip()
+        if not token or not token.isascii() or any(c.isspace() for c in token):
+            raise RuntimeError("data/admin.pat 为空或格式无效")
+        e = self.env
+        conn = http.client.HTTPConnection("127.0.0.1", int(e["ZITADEL_PORT"]), timeout=5)
+        try:
+            method = "GET" if body is None else "PUT"
+            conn.request(method, "/v2/features/instance",
+                         body=None if body is None else json.dumps(body),
+                         headers={"Host": e["HONLADER_CANONICAL_HOST"],
+                                  "Authorization": "Bearer " + token,
+                                  "Content-Type": "application/json"})
+            response = conn.getresponse()
+            if response.status != 200:
+                raise RuntimeError(f"{method} /v2/features/instance 返回 HTTP {response.status}")
+            result = json.load(response)
+            if not isinstance(result, dict):
+                raise RuntimeError("实例配置接口返回格式异常")
+            return result
+        finally:
+            conn.close()
+
+    def sync_login_v2(self) -> bool:
+        """将现有实例的登录策略与新实例默认值保持一致，只更新 loginV2。"""
+        base = self.env["HONLADER_LOGIN_BASE_URI"]
+        if not self.roles["zitadel"] or not base:
+            return False
+        url = urllib.request.urlparse(base)
+        if (url.scheme not in ("http", "https") or not url.hostname or url.username is not None
+                or url.path != "/ui/v2/login/" or url.params or url.query or url.fragment):
+            raise RuntimeError("请将 endpoints.login_base_uri 设为完整的 /ui/v2/login/ 公开地址")
+
+        def matches() -> bool:
+            current = self._instance_features().get("loginV2") or {}
+            if not isinstance(current, dict):
+                raise RuntimeError("实例 loginV2 配置格式异常")
+            return current.get("required") is True and current.get("baseUri") == base
+
+        if matches():
+            log(f"Login V2 配置已一致 {base}")
+            return False
+        self._instance_features({"loginV2": {"required": True, "baseUri": base}})
+        wait_until("确认实例 Login V2 配置", matches, 10)
+        log(f"已同步实例 Login V2 配置 {base}")
+        return True
+
     def reset_admin_password(self) -> None:
         pat_file = self.data / "admin.pat"
         if not pat_file.is_file():
@@ -1385,13 +1434,18 @@ def supervisor(rt: Runtime) -> None:
             wait_until("统一入口 Caddy", lambda: http_ok(
                 probe, insecure=(scheme == "https")), 60, abort=restart_event)
 
+        if roles["zitadel"]:
+            try:
+                rt.bind_domains()
+            except Exception as exc:
+                log(f"域名自动绑定失败（不影响主域名）: {exc}")
+            try:
+                rt.sync_login_v2()
+            except (OSError, ValueError, RuntimeError, http.client.HTTPException) as exc:
+                log(f"警告：实例 Login V2 同步失败，登录可能仍使用旧配置。{exc}")
+
         log(f"HonLader 本机服务就绪: {', '.join(active)}")
         log(f"数据目录: {rt.root}")
-        try:
-            if roles["zitadel"]:
-                rt.bind_domains()
-        except Exception as exc:
-            log(f"域名自动绑定失败（不影响主域名）: {exc}")
 
         restarts: dict[str, int] = {}
         (rt.run_dir / "restart.flag").unlink(missing_ok=True)

@@ -2,6 +2,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import call, patch
 
 from honlader_server import CONFIG_KEYS, CONFIG_TEMPLATE, REPO, Runtime
 
@@ -77,3 +78,57 @@ class LoginReleaseTests(unittest.TestCase):
         self.rt.config_file.write_text(value)
         with self.assertRaisesRegex(RuntimeError, "zitadel_api_url"):
             self.rt.load()
+
+
+class LoginPolicyTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.rt = Runtime(Path(tmp.name))
+        self.rt.config_file.write_text("network:\n  domain: localhost\n  external_port: 8080\n")
+        self.rt.load()
+        self.base = "http://localhost:8080/ui/v2/login/"
+
+    def test_migrate_and_verify_then_skip(self):
+        old = {"loginV2": {"baseUri": "http://127.0.0.1:3000/ui/v2/login/"}}
+        wanted = {"required": True, "baseUri": self.base}
+        new = {"loginV2": {**wanted, "source": "SOURCE_INSTANCE"}}
+        with patch.object(self.rt, "_instance_features", side_effect=[old, {}, old, new, new]) as api, \
+                patch("honlader_server.time.sleep"):
+            self.assertTrue(self.rt.sync_login_v2())
+            self.assertFalse(self.rt.sync_login_v2())
+            self.assertEqual(api.call_args_list, [call(), call({"loginV2": wanted}), call(), call(), call()])
+
+    def test_change_only_base_uri(self):
+        self.rt.config_file.write_text("network:\n  domain: auth.example.org\n  external_scheme: https\n  external_port: 443\n")
+        self.rt.load()
+        wanted = {"loginV2": {"required": True, "baseUri": "https://auth.example.org/ui/v2/login/"}}
+        old = {"loginV2": {"required": True, "baseUri": self.base}}
+        with patch.object(self.rt, "_instance_features", side_effect=[old, {}, wanted]) as api:
+            self.assertTrue(self.rt.sync_login_v2())
+            self.assertEqual(api.call_args_list, [call(), call(wanted), call()])
+
+    def test_skip_remote_and_empty(self):
+        with patch.object(self.rt, "_instance_features") as api:
+            self.rt.roles["zitadel"] = False
+            self.assertFalse(self.rt.sync_login_v2())
+            self.rt.roles["zitadel"] = True
+            self.rt.env["HONLADER_LOGIN_BASE_URI"] = ""
+            self.assertFalse(self.rt.sync_login_v2())
+            self.rt.env["HONLADER_LOGIN_BASE_URI"] = "http://localhost:8080/ui/login/"
+            with self.assertRaises(RuntimeError):
+                self.rt.sync_login_v2()
+            api.assert_not_called()
+
+    def test_local_api_does_not_follow_redirect(self):
+        self.rt.data.mkdir()
+        (self.rt.data / "admin.pat").write_text("test-only")
+        with patch("honlader_server.http.client.HTTPConnection") as client:
+            connection = client.return_value
+            connection.getresponse.return_value.status = 302
+            with self.assertRaisesRegex(RuntimeError, "HTTP 302"):
+                self.rt.sync_login_v2()
+            client.assert_called_once_with("127.0.0.1", 8081, timeout=5)
+            connection.request.assert_called_once()
+            self.assertEqual(connection.request.call_args.kwargs["headers"]["Host"], "localhost:8080")
+            connection.close.assert_called_once()
