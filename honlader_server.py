@@ -82,6 +82,8 @@ CONFIG_KEYS = {
     "paths.login_archive": "ZITADEL_LOGIN_ARCHIVE",
     "paths.mcp_root": "HONLADER_MCP_ROOT",
     "mcp.public_url": "CONSOLE_MCP_PUBLIC_URL",
+    "mcp.guide_bff_url": "CONSOLE_MCP_GUIDE_BFF_URL",
+    "mcp.guide_remote_url": "CONSOLE_MCP_GUIDE_REMOTE_URL",
     "mcp.allowed_origins": "CONSOLE_MCP_ALLOWED_ORIGINS",
     "mcp.authorization_issuer": "HONLADER_MCP_AUTHORIZATION_ISSUER",
     "mcp.service_identity_ref": "HONLADER_MCP_SERVICE_IDENTITY_REF",
@@ -146,6 +148,8 @@ paths:
 # 远程 MCP：仅 roles.mcp: true 时生效，公开地址必须是 HTTPS 且以 /mcp 结尾
 mcp:
   public_url:                   # 例 https://mcp.example.com/mcp
+  guide_bff_url:                # 「我的 MCP」使用指南展示的本地 BFF 地址，留空自动按 domain + external_port 推导
+  guide_remote_url:             # 「我的 MCP」使用指南展示的远程 MCP 地址，留空使用 public_url
   allowed_origins:              # 逗号分隔的浏览器 Origin 白名单
   authorization_issuer:         # 授权服务 issuer，默认使用 network.domain + external_port
   service_identity_ref:         # 服务身份凭据引用说明；真实密钥只放 secrets.env
@@ -487,6 +491,9 @@ class Runtime:
             "HONLADER_MCP_HOST": cfg.get("HONLADER_MCP_HOST", "127.0.0.1"),
             "HONLADER_MCP_PORT": cfg.get("HONLADER_MCP_PORT", "9092"),
             "CONSOLE_MCP_BASE_URL": issuer,
+            "CONSOLE_MCP_PUBLIC_URL": cfg.get("CONSOLE_MCP_PUBLIC_URL", ""),
+            "CONSOLE_MCP_GUIDE_BFF_URL": cfg.get("CONSOLE_MCP_GUIDE_BFF_URL") or issuer,
+            "CONSOLE_MCP_GUIDE_REMOTE_URL": cfg.get("CONSOLE_MCP_GUIDE_REMOTE_URL") or cfg.get("CONSOLE_MCP_PUBLIC_URL", ""),
             "CONSOLE_MCP_REMOTE_ENABLED": "true" if self.roles["mcp"] else "false",
         })
         if self.roles["ops"]:
