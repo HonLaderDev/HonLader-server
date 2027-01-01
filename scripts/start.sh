@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
-# Unified launcher for the HonLader local stack.
-# 统一启动 HonLader 本地全栈。
-# Starts PostgreSQL, Redis, ZITADEL, Login V2 and Console BFF as one process tree,
-# managed by orckit as a single process (/root/workspace/orc/orckit.yaml).
-# 把 PostgreSQL、Redis、ZITADEL、Login V2、Console BFF 作为同一进程树启动，
-# 由 orckit 作为单个进程统一管理。
+# Unified launcher and supervisor for the HonLader local stack.
+# 统一启动并守护 HonLader 本地全栈。
+# Starts PostgreSQL, Redis, ZITADEL, Login V2 and Console BFF in one process tree,
+# streams every service's log to this terminal (prefixed by service name) while
+# also keeping per-service log files, and never exits until stopped by orckit.
+# 把全部服务作为同一进程树启动，日志按服务名前缀统一输出到当前终端，同时保留单服务日志文件；
+# 除非被 orckit 停止，否则启动脚本永不退出。
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -16,7 +17,7 @@ source "$ROOT/scripts/common.sh"
   || { echo "run bash scripts/bootstrap.sh first" >&2; exit 1; }
 honlader_load_env
 
-for cmd in zitadel node psql redis-cli redis-server openssl setpriv curl; do
+for cmd in zitadel node psql redis-cli redis-server openssl setpriv curl sed tee; do
   command -v "$cmd" >/dev/null || { echo "missing command: $cmd" >&2; exit 1; }
 done
 [[ -f "$HONLADER_PGDATA/PG_VERSION" ]] \
@@ -27,29 +28,87 @@ done
 mkdir -p "$HONLADER_RUN" "$HONLADER_LOGS" "$HONLADER_REDIS_DATA"
 chown postgres:postgres "$HONLADER_RUN"
 echo "$$" > "$HONLADER_RUN/launcher.pid"
+rm -f "$HONLADER_RUN"/*.pid
 
 SHIM="$ROOT/vendor/libshmem_memfd.so"
 [[ -f "$SHIM" ]] || bash "$ROOT/scripts/build-shmem.sh"
 
-PIDS=()
+WORKERS=()
 cleanup() {
-  local code=$?
   trap - EXIT TERM INT HUP
-  local i pid
-  for ((i = ${#PIDS[@]} - 1; i >= 0; i--)); do
-    kill -TERM "${PIDS[$i]}" 2>/dev/null || true
+  local pid
+  for pid in "$HONLADER_RUN"/*.pid; do
+    [[ -f "$pid" ]] || continue
+    kill -TERM "$(cat "$pid")" 2>/dev/null || true
   done
-  for pid in "${PIDS[@]}"; do
-    for _ in {1..30}; do
-      kill -0 "$pid" 2>/dev/null || break
-      sleep 0.2
+  for _ in {1..25}; do
+    local alive=0
+    for pid in "$HONLADER_RUN"/*.pid; do
+      [[ -f "$pid" ]] || continue
+      kill -0 "$(cat "$pid")" 2>/dev/null && alive=1
     done
-    kill -KILL "$pid" 2>/dev/null || true
+    ((alive == 0)) && break
+    sleep 0.2
   done
-  rm -f "$HONLADER_RUN/launcher.pid"
-  exit "$code"
+  for pid in "$HONLADER_RUN"/*.pid; do
+    [[ -f "$pid" ]] || continue
+    kill -KILL "$(cat "$pid")" 2>/dev/null || true
+  done
+  for pid in "${WORKERS[@]}"; do
+    kill -TERM "$pid" 2>/dev/null || true
+  done
+  rm -f "$HONLADER_RUN"/*.pid "$HONLADER_RUN/launcher.pid"
+  echo "[supervisor] HonLader stack stopped"
+  exit 0
 }
 trap cleanup EXIT TERM INT HUP
+
+# Run one service: prefix every output line with [name], stream to this terminal
+# and append to data/logs/<name>.log. Record the exec'd service PID for supervision.
+# 启动单个服务：输出按服务名前缀统一打到终端，并追加到单服务日志；记录真实 PID 供守护。
+launch() {
+  local name="$1"; shift
+  (
+    echo "$BASHPID" > "$HONLADER_RUN/$name.pid"
+    exec "$@"
+  ) 2>&1 | sed -u "s/^/[$name] /" | tee -a "$HONLADER_LOGS/$name.log" &
+  WORKERS+=($!)
+}
+
+start_postgres() {
+  # setpriv execs in place so the recorded PID is postgres itself.
+  launch postgres setpriv --reuid=postgres --regid=postgres --clear-groups \
+    env LD_PRELOAD="$SHIM" "$PGBIN/postgres" \
+    -D "$HONLADER_PGDATA" \
+    -p "$HONLADER_PG_PORT" \
+    -k "$HONLADER_RUN" \
+    -c listen_addresses=127.0.0.1 \
+    -c dynamic_shared_memory_type=mmap \
+    -c unix_socket_directories="$HONLADER_RUN"
+}
+
+start_redis() {
+  launch redis redis-server \
+    --bind 127.0.0.1 \
+    --port "$HONLADER_REDIS_PORT" \
+    --dir "$HONLADER_REDIS_DATA" \
+    --dbfilename dump.rdb \
+    --pidfile "$HONLADER_RUN/redis-server.pid" \
+    --logfile "$HONLADER_LOGS/redis.log" \
+    --daemonize no --save 900 1 --appendonly no
+}
+
+start_zitadel() {
+  launch zitadel bash -c 'cd "$1" && exec zitadel start-from-init --masterkeyFromEnv --tlsMode disabled --init-projections' _ "$HONLADER_RUNTIME_ROOT"
+}
+
+start_login() {
+  launch login bash -c 'cd "$1" && exec sh ./entrypoint.sh node server.mjs' _ "$HONLADER_LOGIN_DIR"
+}
+
+start_console_bff() {
+  launch console-bff bash -c 'cd "$1" && exec "$2"' _ "$CONSOLE_BFF_ROOT" "$CONSOLE_BFF_BIN"
+}
 
 wait_for() {
   local label="$1" cmd="$2" attempts="$3" delay="$4"
@@ -60,23 +119,17 @@ wait_for() {
     fi
     sleep "$delay"
   done
-  echo "timed out waiting for $label" >&2
+  echo "[supervisor] timed out waiting for $label" >&2
   return 1
 }
 
-echo "==> starting PostgreSQL on 127.0.0.1:${HONLADER_PG_PORT} (${HONLADER_PGDATA})"
-# setpriv execs in place so the tracked PID is postgres itself.
-setpriv --reuid=postgres --regid=postgres --clear-groups \
-  env LD_PRELOAD="$SHIM" "$PGBIN/postgres" \
-  -D "$HONLADER_PGDATA" \
-  -p "$HONLADER_PG_PORT" \
-  -k "$HONLADER_RUN" \
-  -c listen_addresses=127.0.0.1 \
-  -c dynamic_shared_memory_type=mmap \
-  -c unix_socket_directories="$HONLADER_RUN" \
-  >> "$HONLADER_LOGS/postgres.log" 2>&1 &
-PIDS+=($!)
+service_alive() {
+  local pid_file="$HONLADER_RUN/$1.pid"
+  [[ -f "$pid_file" ]] && kill -0 "$(cat "$pid_file")" 2>/dev/null
+}
 
+echo "[supervisor] starting PostgreSQL on 127.0.0.1:${HONLADER_PG_PORT} (${HONLADER_PGDATA})"
+start_postgres
 wait_for "PostgreSQL" "honlader_psql -d postgres -tAc 'SELECT 1'" 60 0.5
 
 # Ensure this instance's roles and databases exist / 确保本实例角色与数据库存在
@@ -89,25 +142,17 @@ fi
 for db in "$ZITADEL_DATABASE_POSTGRES_DATABASE" honlader_console honlader_app; do
   if [[ "$(honlader_psql -d postgres -tAc "SELECT 1 FROM pg_database WHERE datname='${db}'")" != "1" ]]; then
     honlader_psql -d postgres -v ON_ERROR_STOP=1 -c "CREATE DATABASE \"${db}\";"
-    echo "created database: $db"
+    echo "[supervisor] created database: $db"
   fi
 done
 honlader_psql -d postgres -v ON_ERROR_STOP=1 \
   -c "GRANT ALL ON DATABASE \"${ZITADEL_DATABASE_POSTGRES_DATABASE}\" TO zitadel;"
 
-echo "==> starting Redis on 127.0.0.1:${HONLADER_REDIS_PORT} (${HONLADER_REDIS_DATA})"
-redis-server \
-  --bind 127.0.0.1 \
-  --port "$HONLADER_REDIS_PORT" \
-  --dir "$HONLADER_REDIS_DATA" \
-  --dbfilename dump.rdb \
-  --pidfile "$HONLADER_RUN/redis.pid" \
-  --logfile "$HONLADER_LOGS/redis.log" \
-  --daemonize no --save 900 1 --appendonly no &
-PIDS+=($!)
+echo "[supervisor] starting Redis on 127.0.0.1:${HONLADER_REDIS_PORT} (${HONLADER_REDIS_DATA})"
+start_redis
 wait_for "Redis" "redis-cli -p '$HONLADER_REDIS_PORT' ping | grep -q PONG" 40 0.25
 
-echo "==> starting ZITADEL on ${HONLADER_DOMAIN}:${ZITADEL_PORT}"
+echo "[supervisor] starting ZITADEL on ${HONLADER_DOMAIN}:${ZITADEL_PORT}"
 export ZITADEL_EXTERNALDOMAIN="$HONLADER_DOMAIN"
 export ZITADEL_EXTERNALPORT="$HONLADER_EXTERNAL_PORT"
 export ZITADEL_EXTERNALSECURE=false
@@ -128,24 +173,20 @@ export ZITADEL_OIDC_DEFAULTLOGINURLV2="${LOGIN_BASE_URI}login?authRequest="
 export ZITADEL_OIDC_DEFAULTLOGOUTURLV2="${LOGIN_BASE_URI}logout?post_logout_redirect="
 export ZITADEL_SAML_DEFAULTLOGINURLV2="${LOGIN_BASE_URI}login?samlRequest="
 
-( cd "$HONLADER_RUNTIME_ROOT" && exec zitadel start-from-init --masterkeyFromEnv --tlsMode disabled --init-projections ) \
-  >> "$HONLADER_LOGS/zitadel.log" 2>&1 &
-PIDS+=($!)
+start_zitadel
 wait_for "ZITADEL" "curl -fsS 'http://${HONLADER_DOMAIN}:${ZITADEL_PORT}/debug/ready'" 240 1
 
-echo "==> starting Login V2 on 0.0.0.0:${HONLADER_LOGIN_PORT}"
+echo "[supervisor] starting Login V2 on 0.0.0.0:${HONLADER_LOGIN_PORT}"
 export PORT="$HONLADER_LOGIN_PORT"
 export HOSTNAME=0.0.0.0
 export ZITADEL_API_URL="$LOGIN_API_URL"
 export ZITADEL_SERVICE_USER_TOKEN_FILE="$HONLADER_DATA/login-client.pat"
 export NODE_PATH="$HONLADER_LOGIN_DIR/.next/node_modules:$HONLADER_LOGIN_DIR/apps/login/node_modules"
 
-( cd "$HONLADER_LOGIN_DIR" && sh ./entrypoint.sh node server.mjs ) \
-  >> "$HONLADER_LOGS/login.log" 2>&1 &
-PIDS+=($!)
+start_login
 wait_for "Login V2" "curl -fsS 'http://127.0.0.1:${HONLADER_LOGIN_PORT}/ui/v2/login/healthy'" 60 0.5
 
-echo "==> starting Console BFF on :${HONLADER_EXTERNAL_PORT}"
+echo "[supervisor] starting Console BFF on :${HONLADER_EXTERNAL_PORT}"
 CONSOLE_BFF_ROOT="${CONSOLE_BFF_ROOT:-$ROOT/../HonLader-console-bff}"
 CONSOLE_WEB_DIST="${CONSOLE_WEB_DIST:-$ROOT/../HonLader-console-web/dist}"
 CONSOLE_BFF_BIN="${CONSOLE_BFF_BIN:-$CONSOLE_BFF_ROOT/bin/console-bff}"
@@ -173,19 +214,29 @@ else
   export CONSOLE_POSTGRES_DSN="postgres://postgres:${ZITADEL_DATABASE_POSTGRES_ADMIN_PASSWORD}@127.0.0.1:${HONLADER_PG_PORT}/honlader_console?sslmode=disable"
 fi
 
-( cd "$CONSOLE_BFF_ROOT" && exec "$CONSOLE_BFF_BIN" ) \
-  >> "$HONLADER_LOGS/console-bff.log" 2>&1 &
-PIDS+=($!)
+start_console_bff
 wait_for "Console BFF" "curl -fsS 'http://${HONLADER_DOMAIN}:${HONLADER_EXTERNAL_PORT}/api/v1/health'" 60 0.5
 
-echo "HonLader stack ready: http://${HONLADER_DOMAIN}:${HONLADER_EXTERNAL_PORT}/ui/console/"
-echo "Runtime root: $HONLADER_RUNTIME_ROOT"
+echo "[supervisor] HonLader stack ready: http://${HONLADER_DOMAIN}:${HONLADER_EXTERNAL_PORT}/ui/console/"
+echo "[supervisor] runtime root: $HONLADER_RUNTIME_ROOT"
 
-# Stay alive until orckit terminates the process group or a child exits.
-# 保持前台运行，直到 orckit 终止进程组或任一子进程退出。
-set +e
-wait -n "${PIDS[@]}"
-status=$?
-set -e
-echo "a HonLader process exited (status $status); shutting down the stack" >&2
-exit 1
+# Supervise services forever; a crashed service is restarted, never kills the stack.
+# 永久守护各服务；单个服务异常退出会自动重启，不会导致整栈退出。
+declare -A RESTARTS
+while true; do
+  sleep 2
+  for name in postgres redis zitadel login console-bff; do
+    if ! service_alive "$name"; then
+      count=$(( ${RESTARTS[$name]:-0} + 1 ))
+      RESTARTS[$name]=$count
+      echo "[supervisor] $name exited; restarting ($count)"
+      case "$name" in
+        postgres)    start_postgres ;;
+        redis)       start_redis ;;
+        zitadel)     start_zitadel ;;
+        login)       start_login ;;
+        console-bff) start_console_bff ;;
+      esac
+    fi
+  done
+done
