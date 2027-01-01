@@ -848,7 +848,7 @@ def supervisor(rt: Runtime) -> None:
         root = Path(e["CONSOLE_BFF_ROOT"])
         binary = root / "bin" / "console-bff"
         if not binary.is_file():
-            run(["go", "build", "-o", "bin/console-bff", "./cmd/server"], cwd=root)
+            run(["go", "build", "-v", "-o", "bin/console-bff", "./cmd/server"], cwd=root)
         return [str(binary)]
 
     builders = {
