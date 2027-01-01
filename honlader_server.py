@@ -680,7 +680,7 @@ class Runtime:
             "CONSOLE_CANONICAL_HOST": canonical,
             "CONSOLE_OIDC_ISSUER": issuer,
             "CONSOLE_REDIRECT_URI": f"{issuer}/ui/console/auth/callback",
-            "CONSOLE_POST_LOGOUT_REDIRECT_URI": f"{issuer}/ui/console/signedout",
+            "CONSOLE_POST_LOGOUT_REDIRECT_URI": f"{web_url or issuer}/ui/console",
             "CONSOLE_REDIS_ADDR": f"{redis_host}:{redis_port}",
             "CONSOLE_REDIS_KEY_PREFIX": f"{stack}-console:",
             "HONLADER_OPS_HOST": bind,
