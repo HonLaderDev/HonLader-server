@@ -3,3 +3,5 @@
 /login/
 /vendor/*.so
 *.log
+__pycache__/
+*.pyc
