@@ -109,13 +109,17 @@ python3 honlader_server.py <数据目录> --reset-admin-password
 
 ## 与 orckit 配合
 
-在 orckit 工作区（例如与代码仓库平级的 `~/orc`）的 `orckit.yaml` 中把 HonLader-server 作为单个进程托管，全部使用相对路径：
+在 orckit 工作区的 `orckit.yaml` 中把 HonLader-server 作为单个进程托管。**orckit 的 `cwd` 与 `logs.dir` 相对调用 `orc` 时的工作目录解析，因此必须使用绝对路径**（路径按实际部署位置替换）：
 
 ```yaml
+logs:
+  enabled: true
+  dir: /srv/honlader/orc/.orckit/logs
+
 processes:
   honlader-server:
-    command: python3 ../HonLaderDev/HonLader-server/honlader_server.py ./HonLader-server
-    cwd: .
+    command: python3 /srv/honlader/HonLader-server/honlader_server.py /srv/honlader/orc/HonLader-server
+    cwd: /srv/honlader/orc
     url: http://localhost:8080/ui/console/
     ports: [8080, 8081, 3000, 5432, 6379]
     ready:
@@ -124,7 +128,7 @@ processes:
       timeout_ms: 240000
 ```
 
-之后直接用 `python3 honlader_server.py --restart` 即可，无需在 orckit 面板操作。
+之后无论从哪个目录执行 `orc start -c /srv/honlader/orc/orckit.yaml` 都能正常工作；用 `python3 honlader_server.py --restart` 即可原地重启，无需在 orckit 面板操作。
 
 ## SysVIPC 兼容库
 
