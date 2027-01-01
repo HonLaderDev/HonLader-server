@@ -1,0 +1,139 @@
+# HonLader-server
+
+HonLader 本地/分布式运行器：一个 Python 文件管理 PostgreSQL、Redis、ZITADEL、Login V2、Console BFF 的初始化、启动、日志汇总与守护。不依赖 systemd、Docker 或 process-compose；可直接运行，也可由 [orckit](https://github.com/dominicbartl/orckit) 等进程管理器托管。
+
+## 快速开始
+
+```bash
+python3 honlader_server.py <数据目录>
+```
+
+只需一个参数：数据目录。目录不存在或缺少配置时会自动初始化，然后启动本机承担的服务并守护；所有服务日志按 `[postgres]` / `[redis]` / `[zitadel]` / `[login]` / `[console-bff]` 前缀统一输出到当前终端，同时写入 `<数据目录>/data/logs/<name>.log`。任一服务退出会自动重启，Ctrl-C / SIGTERM 优雅停全栈。
+
+也可先只初始化：
+
+```bash
+python3 honlader_server.py <数据目录> --bootstrap-only
+```
+
+## 数据目录结构
+
+```
+<数据目录>/
+├── config.yaml       # 统一非敏感配置（中文注释）
+├── secrets.env       # 敏感配置（chmod 600，禁止提交 Git）
+├── data/
+│   ├── pg/           # PostgreSQL PGDATA（仅本机运行 PostgreSQL 时使用）
+│   ├── redis/        # Redis 数据
+│   ├── run/          # pid、unix socket、launcher.argv、restart.flag
+│   ├── logs/         # 各服务日志
+│   └── *.pat / system-user-1.pem / system-user-1.pub
+└── login/            # Login V2 解压目录（仅本机运行 Login V2 时使用）
+```
+
+## 配置
+
+`config.yaml` 示例（首次启动自动生成，含中文注释）：
+
+```yaml
+stack:
+  name: main
+
+# 本机承担的角色；false 表示不启动，改用 endpoints 中的远端地址
+roles:
+  postgres: true
+  redis: true
+  zitadel: true
+  login: true
+  console_bff: true
+
+# 角色为 false 时必须填写对应远端地址
+endpoints:
+  postgres_host:
+  postgres_port:
+  redis_host:
+  redis_port:
+  zitadel_api_url:
+  zitadel_external_url:
+  login_base_uri:
+  console_bff_url:
+
+network:
+  domain: localhost           # 主域名（ZITADEL ExternalDomain / OIDC issuer）
+  extra_domains: [127.0.0.1]  # 额外绑定域名，启动时自动通过 System API 注册
+  external_port: 8080
+  zitadel_port: 8081
+  login_port: 3000
+  postgres_port: 5432
+  redis_port: 6379
+  local_bind: 127.0.0.1       # 本机 PG/Redis 监听地址
+
+paths:
+  console_bff_root:           # 留空默认 ../HonLader-console-bff
+  console_web_dist:           # 留空默认 ../HonLader-console-web/dist
+  login_archive:              # 留空默认 <数据目录>/zitadel-login.tar.gz
+
+postgres:
+  database: zitadel
+  admin_user: postgres
+  user: zitadel
+```
+
+`secrets.env` 存放 `ZITADEL_MASTERKEY`、`ZITADEL_SESSION_COOKIE_SECRET`、数据库密码、初始管理员密码、Console BFF 机密，以及跨设备运行 Login V2 时所需的 `ZITADEL_LOGIN_CLIENT_PAT`。多机部署时各设备使用同一份 `config.yaml` 与 `secrets.env`，只调整 `roles` 与 `endpoints`。
+
+## 拆分部署
+
+同一套配置可把服务拆到不同设备，例如：
+
+| 设备 | roles | 需要填写的 endpoints |
+| --- | --- | --- |
+| A | `zitadel` | `postgres_host`、`redis_host` |
+| B | `postgres`、`redis` | 无 |
+| C | `login` | `zitadel_api_url`，并在 secrets.env 填 `ZITADEL_LOGIN_CLIENT_PAT` |
+| D | `console_bff` | `postgres_host`、`redis_host`、`zitadel_api_url` |
+
+启动前会等待所需远端依赖就绪；`--status` 会显示本机角色与各远端端点状态。
+
+## 运维命令
+
+`data_dir` 可省略；省略时自动探测运行中的实例，探测不到或多个实例时直接报错并提示指定目录。
+
+```bash
+python3 honlader_server.py --status                 # 查看健康状态
+python3 honlader_server.py --restart                # 原地重启（重新执行原命令行参数）
+python3 honlader_server.py --stop                   # 停止运行中的服务
+python3 honlader_server.py <数据目录> --reset-admin-password
+```
+
+`--restart` 通过 `SIGHUP` 通知运行中的启动器先停掉本机服务，再以**原 PID 原地 `os.execv` 重跑自身**，因此代码与配置改动会生效，且由 orckit 托管时 PID 不变、不会触发 `failed`。命令会阻塞等待新版本就绪后返回。
+
+## 与 orckit 配合
+
+在 `/root/workspace/orc/orckit.yaml` 中把 HonLader-server 作为单个进程托管：
+
+```yaml
+processes:
+  honlader-server:
+    command: python3 /path/to/HonLader-server/honlader_server.py /path/to/data-dir
+    cwd: /root/workspace/orc
+    url: http://localhost:8080/ui/console/
+    ports: [8080, 8081, 3000, 5432, 6379]
+    ready:
+      type: http
+      url: http://localhost:8080/api/v1/health
+      timeout_ms: 240000
+```
+
+之后直接用 `python3 honlader_server.py --restart` 即可，无需在 orckit 面板操作。
+
+## SysVIPC 兼容库
+
+Android/Termux 等内核可能不支持 SysVIPC。启动器会先探测 `shmget`：仅在不支持且本机运行 PostgreSQL 时，才用 `gcc` 把 `vendor/libshmem_memfd.c` 编译为 `vendor/libshmem_memfd.so`（已 gitignore），并只对 PostgreSQL 进程注入 `LD_PRELOAD` 与 `-c dynamic_shared_memory_type=mmap`。支持 SysVIPC 的内核不会构建或加载该库。
+
+## 依赖
+
+- Python 3.10+（仅标准库）
+- PostgreSQL（`initdb` / `postgres` / `psql`）、Redis（`redis-server` / `redis-cli`）
+- ZITADEL、Node.js（Login V2）
+- Console BFF 二进制与前端发布目录（由 `HonLader-console-bff` / `HonLader-console-web` 提供；前端原子发布见 `HonLader-console-web/scripts/release.sh`）
+- `openssl`、`curl`、`gcc`（仅在需要构建 SysVIPC 兼容库时）
