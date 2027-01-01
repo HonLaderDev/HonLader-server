@@ -9,6 +9,8 @@ Usage / 用法:
     python3 honlader_server.py <数据目录> --bootstrap-only # 仅初始化
     python3 honlader_server.py <数据目录> --status         # 查看健康状态
     python3 honlader_server.py <数据目录> --reset-admin-password
+    python3 honlader_server.py [数据目录] --restart         # 原地重启运行中的服务（等同重新执行原参数）
+    python3 honlader_server.py [数据目录] --stop            # 停止运行中的服务
 
 数据目录内容 / Data directory layout:
     config.yaml      非敏感统一配置（中文注释）
@@ -662,9 +664,124 @@ class Service:
             pass
 
 
-def wait_until(label: str, check: Callable[[], bool], timeout: float) -> None:
+class RestartRequested(Exception):
+    """收到 SIGHUP，请求原 PID 重新 exec 自身。"""
+
+
+def process_alive(pid: int) -> bool:
+    if os.name != "posix":
+        try:
+            os.kill(pid, 0)
+            return True
+        except OSError:
+            return False
+    stat = Path(f"/proc/{pid}/stat")
+    if stat.is_file():
+        try:
+            state = stat.read_text(encoding="utf-8").rsplit(")", 1)[1].split()[0]
+            return state != "Z"  # 排除僵尸进程
+        except (OSError, IndexError):
+            return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+def discover_launchers() -> list[tuple[int, Path]]:
+    """扫描系统进程，找出正在运行的 honlader_server.py 启动器及其数据目录。"""
+    found: dict[int, Path] = {}
+    if os.name != "posix":
+        return []
+    out = subprocess.run(["ps", "-eo", "pid=,args="], text=True,
+                         capture_output=True, check=False).stdout
+    for line in out.splitlines():
+        parts = line.strip().split(None, 1)
+        if len(parts) != 2:
+            continue
+        try:
+            pid = int(parts[0])
+        except ValueError:
+            continue
+        if pid == os.getpid():
+            continue
+        try:
+            argv = shlex.split(parts[1])
+        except ValueError:
+            continue
+        if any(a in ("--restart", "--stop", "--status", "--bootstrap-only") for a in argv):
+            continue
+        idx = next((i for i, a in enumerate(argv) if a.endswith("honlader_server.py")), -1)
+        if idx <= 0 or "python" not in os.path.basename(argv[idx - 1]):
+            continue
+        dirs = [Path(a).expanduser().resolve() for a in argv[idx + 1:] if not a.startswith("-")]
+        if len(dirs) != 1 or not (dirs[0] / "config.yaml").is_file():
+            continue
+        found[pid] = dirs[0]
+    return list(found.items())
+
+
+def resolve_running(data_dir: Path | None) -> tuple[int, Path]:
+    """确定目标运行实例：显式数据目录优先，否则自动探测（多个则报错）。"""
+    if data_dir is not None:
+        root = data_dir.expanduser().resolve()
+        pid_file = root / "data" / "run" / "launcher.pid"
+        if pid_file.is_file():
+            try:
+                pid = int(pid_file.read_text(encoding="utf-8").strip())
+            except ValueError:
+                pid = -1
+            if pid > 0 and process_alive(pid):
+                return pid, root
+        for pid, discovered in discover_launchers():
+            if discovered == root:
+                return pid, root
+        raise RuntimeError(f"未发现运行中的 HonLader 服务（数据目录 {root}）；--restart/--stop 只能在服务运行时使用")
+
+    candidates = discover_launchers()
+    if not candidates:
+        raise RuntimeError("未发现运行中的 HonLader 服务；--restart/--stop 只能在服务运行时使用")
+    if len(candidates) > 1:
+        detail = ", ".join(f"PID {pid} ({d})" for pid, d in candidates)
+        raise RuntimeError(f"检测到多个运行中的 HonLader 实例，请指定数据目录：{detail}")
+    return candidates[0]
+
+
+def cli_restart(data_dir: Path | None) -> None:
+    pid, root = resolve_running(data_dir)
+    flag = root / "data" / "run" / "restart.flag"
+    log(f"向 PID {pid} 发送重启信号（数据目录 {root}）")
+    os.kill(pid, signal.SIGHUP)
+    wait_until("重启开始", flag.is_file, 15)
+    try:
+        wait_until("重启完成", lambda: not flag.is_file(), 180)
+    except RuntimeError:
+        if not process_alive(pid):
+            raise RuntimeError("重启过程中服务进程已退出，请查看日志")
+        raise
+    if not process_alive(pid):
+        raise RuntimeError("重启后启动器进程不存在")
+    log(f"重启完成（PID {pid}）")
+
+
+def cli_stop(data_dir: Path | None) -> None:
+    pid, root = resolve_running(data_dir)
+    log(f"向 PID {pid} 发送停止信号（数据目录 {root}）")
+    os.kill(pid, signal.SIGTERM)
+    try:
+        wait_until("服务停止", lambda: not process_alive(pid), 30)
+    except RuntimeError:
+        raise RuntimeError(f"PID {pid} 未在 30 秒内退出")
+    log("服务已停止")
+
+
+def wait_until(label: str, check: Callable[[], bool], timeout: float,
+               abort: threading.Event | None = None) -> None:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
+        if abort is not None and abort.is_set():
+            raise RestartRequested()
         if check():
             return
         time.sleep(0.5)
@@ -695,6 +812,10 @@ def supervisor(rt: Runtime) -> None:
     lock = threading.Lock()
     services: dict[str, Service] = {}
     stop_event = threading.Event()
+    restart_event = threading.Event()
+    launcher_argv = [str(Path(__file__).resolve()), *sys.argv[1:]]
+    (rt.run_dir / "launcher.argv").write_text(
+        json.dumps(launcher_argv, ensure_ascii=False), encoding="utf-8")
 
     def create(name: str, cmd: list[str], cwd: Path) -> Service:
         svc = Service(name, cmd, cwd, e,
@@ -757,35 +878,36 @@ def supervisor(rt: Runtime) -> None:
 
     signal.signal(signal.SIGTERM, on_signal)
     signal.signal(signal.SIGINT, on_signal)
+    signal.signal(signal.SIGHUP, lambda *_: restart_event.set())
     rt.run_dir.mkdir(parents=True, exist_ok=True)
     rt.logs.mkdir(parents=True, exist_ok=True)
     if roles["postgres"]:
         ensure_traversable(rt.root)
         chown_postgres(rt.run_dir)
-    (rt.run_dir / "launcher.pid").write_text(str(os.getpid()), encoding="utf-8")
     for pid_file in rt.run_dir.glob("*.pid"):
         pid_file.unlink(missing_ok=True)
+    (rt.run_dir / "launcher.pid").write_text(str(os.getpid()), encoding="utf-8")
 
     def wait_remote_pg() -> None:
         if not roles["postgres"]:
             wait_until(f"远端 PostgreSQL {e['HONLADER_PG_HOST']}:{e['HONLADER_PG_PORT']}",
-                       lambda: tcp_ok(e["HONLADER_PG_HOST"], int(e["HONLADER_PG_PORT"])), 60)
+                       lambda: tcp_ok(e["HONLADER_PG_HOST"], int(e["HONLADER_PG_PORT"])), 60, abort=restart_event)
 
     def wait_remote_redis() -> None:
         if not roles["redis"]:
             wait_until(f"远端 Redis {e['HONLADER_REDIS_HOST']}:{e['HONLADER_REDIS_PORT']}",
-                       lambda: tcp_ok(e["HONLADER_REDIS_HOST"], int(e["HONLADER_REDIS_PORT"])), 60)
+                       lambda: tcp_ok(e["HONLADER_REDIS_HOST"], int(e["HONLADER_REDIS_PORT"])), 60, abort=restart_event)
 
     def wait_remote_zitadel() -> None:
         if not roles["zitadel"]:
             wait_until(f"远端 ZITADEL {e['HONLADER_ZITADEL_API_URL']}",
-                       lambda: http_ok(e["HONLADER_ZITADEL_API_URL"] + "/debug/ready"), 120)
+                       lambda: http_ok(e["HONLADER_ZITADEL_API_URL"] + "/debug/ready"), 120, abort=restart_event)
 
     try:
         if roles["postgres"]:
             log(f"启动 PostgreSQL {e['HONLADER_LOCAL_BIND']}:{e['HONLADER_PG_PORT']} ({rt.pgdata})")
             builders["postgres"]().start()
-            wait_until("PostgreSQL", lambda: rt.psql_query("postgres", "SELECT 1") == "1", 30)
+            wait_until("PostgreSQL", lambda: rt.psql_query("postgres", "SELECT 1") == "1", 30, abort=restart_event)
             admin = e.get("ZITADEL_DATABASE_POSTGRES_ADMIN_USERNAME", "postgres")
             admin_pw = rt.secrets.get("ZITADEL_DATABASE_POSTGRES_ADMIN_PASSWORD", "postgres")
             rt.psql_exec("postgres", f"ALTER USER {admin} WITH PASSWORD '{admin_pw}';")
@@ -807,7 +929,7 @@ def supervisor(rt: Runtime) -> None:
             builders["redis"]().start()
             wait_until("Redis", lambda: subprocess.run(
                 ["redis-cli", "-h", e["HONLADER_LOCAL_BIND"], "-p", e["HONLADER_REDIS_PORT"], "ping"],
-                capture_output=True, text=True).stdout.strip() == "PONG", 10)
+                capture_output=True, text=True).stdout.strip() == "PONG", 10, abort=restart_event)
         else:
             wait_remote_redis()
 
@@ -816,7 +938,7 @@ def supervisor(rt: Runtime) -> None:
             log(f"启动 ZITADEL {e['HONLADER_DOMAIN']}:{e['ZITADEL_PORT']}")
             builders["zitadel"]().start()
             wait_until("ZITADEL", lambda: http_ok(
-                f"http://{e['HONLADER_LOCAL_BIND']}:{e['ZITADEL_PORT']}/debug/ready"), 240)
+                f"http://{e['HONLADER_LOCAL_BIND']}:{e['ZITADEL_PORT']}/debug/ready"), 240, abort=restart_event)
         else:
             wait_remote_zitadel()
 
@@ -825,12 +947,12 @@ def supervisor(rt: Runtime) -> None:
             if rt.secrets.get("ZITADEL_LOGIN_CLIENT_PAT"):
                 e["ZITADEL_SERVICE_USER_TOKEN"] = rt.secrets["ZITADEL_LOGIN_CLIENT_PAT"]
             else:
-                wait_until("Login V2 token", token_file.is_file, 120)
+                wait_until("Login V2 token", token_file.is_file, 120, abort=restart_event)
                 e["ZITADEL_SERVICE_USER_TOKEN"] = token_file.read_text(encoding="utf-8").strip()
             log(f"启动 Login V2 0.0.0.0:{e['HONLADER_LOGIN_PORT']}")
             builders["login"]().start()
             wait_until("Login V2", lambda: http_ok(
-                f"http://{e['HONLADER_LOCAL_BIND']}:{e['HONLADER_LOGIN_PORT']}/ui/v2/login/healthy"), 60)
+                f"http://{e['HONLADER_LOCAL_BIND']}:{e['HONLADER_LOGIN_PORT']}/ui/v2/login/healthy"), 60, abort=restart_event)
 
         if roles["console_bff"]:
             wait_remote_pg()
@@ -842,7 +964,7 @@ def supervisor(rt: Runtime) -> None:
             log(f"启动 Console BFF :{e['HONLADER_EXTERNAL_PORT']}")
             builders["console-bff"]().start()
             wait_until("Console BFF", lambda: http_ok(
-                f"http://{e['HONLADER_LOCAL_BIND']}:{e['HONLADER_EXTERNAL_PORT']}/api/v1/health"), 60)
+                f"http://{e['HONLADER_LOCAL_BIND']}:{e['HONLADER_EXTERNAL_PORT']}/api/v1/health"), 60, abort=restart_event)
 
         log(f"HonLader 本机服务就绪: {', '.join(active)}")
         log(f"数据目录: {rt.root}")
@@ -852,7 +974,10 @@ def supervisor(rt: Runtime) -> None:
             log(f"域名自动绑定失败（不影响主域名）: {exc}")
 
         restarts: dict[str, int] = {}
+        (rt.run_dir / "restart.flag").unlink(missing_ok=True)
         while not stop_event.is_set():
+            if restart_event.is_set():
+                raise RestartRequested()
             time.sleep(2)
             for name, svc in services.items():
                 if not svc.alive():
@@ -860,17 +985,36 @@ def supervisor(rt: Runtime) -> None:
                     restarts[name] = count
                     log(f"{name} 退出，正在重启（第 {count} 次）")
                     builders[name]().start()
+    except RestartRequested:
+        (rt.run_dir / "restart.flag").write_text(str(os.getpid()), encoding="utf-8")
+        shutdown()
+        os.execv(sys.executable, [sys.executable, *launcher_argv])
     finally:
         shutdown()
+        (rt.run_dir / "restart.flag").unlink(missing_ok=True)
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="HonLader-server 统一启动器 / Unified launcher")
-    parser.add_argument("data_dir", type=Path, help="数据目录（包含 config.yaml、secrets.env、data/、login/）")
+    parser.add_argument("data_dir", type=Path, nargs="?",
+                        help="数据目录（包含 config.yaml、secrets.env、data/、login/；--restart/--stop 可省略）")
     parser.add_argument("--bootstrap-only", action="store_true", help="仅初始化数据目录，不启动服务")
     parser.add_argument("--status", action="store_true", help="查看各服务健康状态")
     parser.add_argument("--reset-admin-password", action="store_true", help="重置 Console 管理员密码")
+    parser.add_argument("--restart", action="store_true", help="原地重启运行中的服务（重新执行原参数）")
+    parser.add_argument("--stop", action="store_true", help="停止运行中的服务")
     args = parser.parse_args()
+
+    if args.restart and args.stop:
+        parser.error("--restart 与 --stop 不能同时使用")
+    if args.restart:
+        cli_restart(args.data_dir)
+        return
+    if args.stop:
+        cli_stop(args.data_dir)
+        return
+    if args.data_dir is None:
+        parser.error("需要指定数据目录")
 
     rt = Runtime(args.data_dir)
     if args.bootstrap_only:
