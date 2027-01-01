@@ -30,8 +30,20 @@ chown postgres:postgres "$HONLADER_RUN"
 echo "$$" > "$HONLADER_RUN/launcher.pid"
 rm -f "$HONLADER_RUN"/*.pid
 
-SHIM="$ROOT/vendor/libshmem_memfd.so"
-[[ -f "$SHIM" ]] || bash "$ROOT/scripts/build-shmem.sh"
+# Probe SysVIPC once at boot; build/load the memfd shim only when unsupported.
+# 启动时检测一次 SysVIPC；仅内核不支持时才构建并注入 memfd 兼容库。
+SHIM=""
+PG_COMPAT_ENV=()
+PG_COMPAT_OPTS=()
+if honlader_sysvipc_supported; then
+  echo "[supervisor] SysVIPC supported; no memfd shim needed"
+else
+  SHIM="$ROOT/vendor/libshmem_memfd.so"
+  [[ -f "$SHIM" ]] || bash "$ROOT/scripts/build-shmem.sh"
+  PG_COMPAT_ENV=(env "LD_PRELOAD=$SHIM")
+  PG_COMPAT_OPTS=(-c dynamic_shared_memory_type=mmap)
+  echo "[supervisor] SysVIPC unsupported; using memfd shim $SHIM"
+fi
 
 WORKERS=()
 cleanup() {
@@ -78,12 +90,12 @@ launch() {
 start_postgres() {
   # setpriv execs in place so the recorded PID is postgres itself.
   launch postgres setpriv --reuid=postgres --regid=postgres --clear-groups \
-    env LD_PRELOAD="$SHIM" "$PGBIN/postgres" \
+    "${PG_COMPAT_ENV[@]}" "$PGBIN/postgres" \
     -D "$HONLADER_PGDATA" \
     -p "$HONLADER_PG_PORT" \
     -k "$HONLADER_RUN" \
     -c listen_addresses=127.0.0.1 \
-    -c dynamic_shared_memory_type=mmap \
+    "${PG_COMPAT_OPTS[@]}" \
     -c unix_socket_directories="$HONLADER_RUN"
 }
 

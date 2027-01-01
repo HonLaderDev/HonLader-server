@@ -16,10 +16,15 @@ for cmd in zitadel node psql redis-cli openssl tar runuser gcc; do
 done
 [[ -x "$PGBIN/initdb" ]] || { echo "missing $PGBIN/initdb" >&2; exit 1; }
 
-# Android kernels lack SysVIPC, so PostgreSQL needs the memfd shim.
-# 编译 memfd 兼容层供 PostgreSQL 使用（仅本仓库 vendor/）。
-bash "$ROOT/scripts/build-shmem.sh"
-SHIM="$ROOT/vendor/libshmem_memfd.so"
+# Only build the memfd SysV shm shim when the kernel actually lacks SysVIPC.
+# 仅当内核不支持 SysVIPC 时才编译 memfd 兼容层（产物仅在本仓库 vendor/）。
+SHIM=""
+if honlader_sysvipc_supported; then
+  echo "SysVIPC supported; skipping memfd shim build"
+else
+  bash "$ROOT/scripts/build-shmem.sh"
+  SHIM="$ROOT/vendor/libshmem_memfd.so"
+fi
 
 # /root is 0700 by default; the postgres OS user needs execute-only traversal.
 # /root 默认 0700，postgres 系统用户需要穿越权限（仅 x，不开放列目录）。
@@ -49,9 +54,15 @@ chown postgres:postgres "$HONLADER_RUN"
 if [[ ! -f "$HONLADER_PGDATA/PG_VERSION" ]]; then
   mkdir -p "$HONLADER_PGDATA"
   chown postgres:postgres "$HONLADER_PGDATA"
-  runuser -u postgres -- env LD_PRELOAD="$SHIM" "$PGBIN/initdb" \
-    -D "$HONLADER_PGDATA" -U postgres \
-    --auth-local=trust --auth-host=trust --encoding=UTF8
+  if [[ -n "$SHIM" ]]; then
+    runuser -u postgres -- env LD_PRELOAD="$SHIM" "$PGBIN/initdb" \
+      -D "$HONLADER_PGDATA" -U postgres \
+      --auth-local=trust --auth-host=trust --encoding=UTF8
+  else
+    runuser -u postgres -- "$PGBIN/initdb" \
+      -D "$HONLADER_PGDATA" -U postgres \
+      --auth-local=trust --auth-host=trust --encoding=UTF8
+  fi
   echo "initialized PGDATA at $HONLADER_PGDATA"
 fi
 

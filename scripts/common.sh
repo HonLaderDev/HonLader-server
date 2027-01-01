@@ -49,6 +49,12 @@ honlader_load_env() {
   export ZITADEL_DATABASE_POSTGRES_USER_SSL_MODE=disable
 }
 
+# Return 0 when the kernel supports SysV shared memory, 1 otherwise.
+# 内核支持 SysV 共享内存时返回 0，否则返回 1。
+honlader_sysvipc_supported() {
+  bash "$HONLADER_ROOT/scripts/check-sysvipc.sh"
+}
+
 # psql against this instance's own PostgreSQL cluster over loopback TCP.
 # 通过本机 TCP 连接本实例自己的 PostgreSQL 集群。
 honlader_psql() {
