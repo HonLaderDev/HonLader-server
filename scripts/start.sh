@@ -13,7 +13,7 @@ export HONLADER_ROOT="$ROOT"
 # shellcheck disable=SC1091
 source "$ROOT/scripts/common.sh"
 
-[[ -f "$HONLADER_RUNTIME_ROOT/config/secrets.env" ]] \
+[[ -f "$HONLADER_RUNTIME_ROOT/config.yaml" && -f "$HONLADER_RUNTIME_ROOT/secrets.env" ]] \
   || { echo "run bash scripts/bootstrap.sh first" >&2; exit 1; }
 honlader_load_env
 

@@ -1,0 +1,33 @@
+# ============================================================
+# HonLader-server 统一配置入口（非敏感内容）
+# ------------------------------------------------------------
+# 密钥、数据库密码、PAT、client_secret 等敏感信息不要写在这里，
+# 请放在同目录 secrets.env（chmod 600）。
+# 修改后重启生效：cd /root/workspace/orc && orc start
+# ============================================================
+
+# 实例标识：多实例并存时用于区分 Redis 键前缀等
+stack:
+  name: main
+
+# 网络与端口：同机启动多个实例时，每个实例必须使用不同端口
+network:
+  domain: 127.0.0.1             # 对外访问域名（ZITADEL issuer / Cookie 主域）
+  external_port: 8080           # Console BFF 对外入口端口（OIDC issuer 端口）
+  zitadel_port: 8081            # ZITADEL 内部端口，仅本机访问
+  login_port: 3000              # Login V2 登录页端口
+  postgres_port: 5432           # 本实例 PostgreSQL 端口
+  redis_port: 6379              # 本实例 Redis 端口
+  extra_domains: [localhost]    # 通过 System API 追加的额外域名，可用空格分隔多个
+
+# 路径：运行数据（配置、数据库、日志、Login V2）统一在 HONLADER_RUNTIME_ROOT 内
+paths:
+  console_bff_root: /root/workspace/HonLaderDev/HonLader-console-bff  # Console BFF 源码目录
+  console_web_dist: /root/workspace/HonLaderDev/HonLader-console-web/dist  # 前端原子发布目录
+  login_archive: /root/workspace/zitadel-login.tar.gz  # 官方 Login V2 预构建压缩包
+
+# PostgreSQL：数据固定存放在 <运行时目录>/data/pg，账号密码见 secrets.env
+postgres:
+  database: zitadel             # ZITADEL 主数据库名
+  admin_user: postgres          # 管理员用户名（密码见 secrets.env）
+  user: zitadel                 # ZITADEL 运行时用户名（密码见 secrets.env）

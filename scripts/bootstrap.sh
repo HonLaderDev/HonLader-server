@@ -24,20 +24,20 @@ SHIM="$ROOT/vendor/libshmem_memfd.so"
 # /root is 0700 by default; the postgres OS user needs execute-only traversal.
 # /root 默认 0700，postgres 系统用户需要穿越权限（仅 x，不开放列目录）。
 chmod 711 /root
-mkdir -p "$HONLADER_RUNTIME_ROOT/config"
+mkdir -p "$HONLADER_RUNTIME_ROOT"
 
-# Runtime config files / 运行期配置文件
-if [[ ! -f "$HONLADER_RUNTIME_ROOT/config/defaults.env" ]]; then
-  cp "$ROOT/config/defaults.env.example" "$HONLADER_RUNTIME_ROOT/config/defaults.env"
-  echo "created $HONLADER_RUNTIME_ROOT/config/defaults.env"
+# Unified config (non-secret) + separate secrets file / 统一配置与独立敏感文件
+if [[ ! -f "$HONLADER_RUNTIME_ROOT/config.yaml" ]]; then
+  cp "$ROOT/config/config.yaml.example" "$HONLADER_RUNTIME_ROOT/config.yaml"
+  echo "created $HONLADER_RUNTIME_ROOT/config.yaml"
 fi
-if [[ ! -f "$HONLADER_RUNTIME_ROOT/config/secrets.env" ]]; then
+if [[ ! -f "$HONLADER_RUNTIME_ROOT/secrets.env" ]]; then
   sed \
     -e "s/^ZITADEL_MASTERKEY=.*/ZITADEL_MASTERKEY=$(openssl rand -hex 16)/" \
     -e "s/^ZITADEL_SESSION_COOKIE_SECRET=.*/ZITADEL_SESSION_COOKIE_SECRET=$(openssl rand -hex 32)/" \
-    "$ROOT/config/secrets.env.example" > "$HONLADER_RUNTIME_ROOT/config/secrets.env"
-  chmod 600 "$HONLADER_RUNTIME_ROOT/config/secrets.env"
-  echo "generated $HONLADER_RUNTIME_ROOT/config/secrets.env"
+    "$ROOT/config/secrets.env.example" > "$HONLADER_RUNTIME_ROOT/secrets.env"
+  chmod 600 "$HONLADER_RUNTIME_ROOT/secrets.env"
+  echo "generated $HONLADER_RUNTIME_ROOT/secrets.env"
 fi
 
 honlader_load_env
