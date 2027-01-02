@@ -184,7 +184,7 @@ paths:
   account_config:              # 默认运行目录 data/account-keys/account.json
   login_dist:                   # 默认 ../HonLader-login/dist，使用 current 发布版
   mcp_root:                     # 远程 MCP 源码目录，默认 ../HonLader-mcp
-  caddy_binary:                 # Caddy 可执行文件路径，默认 /usr/local/bin/caddy（缺失时自动安装）
+  caddy_binary:                 # Caddy 可执行文件路径，默认使用系统 PATH 中的 caddy（缺失时自动安装到 /usr/local/bin）
 
 # 远程 MCP：仅 roles.mcp: true 时生效；留空按 <issuer>/mcp 推导并统一走 Caddy 代理
 mcp:
@@ -364,24 +364,19 @@ def build_shim() -> Path:
     return out
 
 
-SYSTEM_CADDY = Path("/usr/local/bin/caddy")
-
-
 def ensure_caddy(rt: "Runtime") -> Path:
-    """定位系统 Caddy：显式配置优先，其次 /usr/local/bin/caddy，再回退系统 PATH，缺失时下载安装。"""
+    """定位系统 Caddy：显式配置优先，其次系统 PATH，缺失时下载安装到系统目录。"""
     explicit = rt.cfg.get("HONLADER_CADDY_BINARY") or os.environ.get("HONLADER_CADDY_BINARY")
     if explicit:
         path = Path(explicit).expanduser()
         if not path.is_file():
             raise RuntimeError(f"找不到 Caddy 可执行文件 {path}")
         return path
-    if SYSTEM_CADDY.is_file():
-        return SYSTEM_CADDY
-    system_dir = SYSTEM_CADDY.parent
-    target = SYSTEM_CADDY
     found = shutil.which("caddy")
     if found:
         return Path(found)
+    system_dir = Path("/usr/local/bin")
+    target = system_dir / "caddy"
     if not os.access(system_dir, os.W_OK):
         raise RuntimeError(
             "系统 PATH 中找不到 Caddy，且无法写入 /usr/local/bin；"
