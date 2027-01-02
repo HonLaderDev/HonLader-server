@@ -157,7 +157,7 @@ roles:
 
 # 统计节点可选配置，详见 analytics/README.md
 analytics:
-  node_id: local           # 跨主机配对前改成唯一 ID
+  node_id: local           # 跨主机添加节点前改成唯一 ID
   name:                    # 控制台显示名称
   port: 3100               # Umami 仅监听回环地址
   sites:                   # 留空自动推导内置站点，纯业务节点填 none
@@ -573,19 +573,19 @@ def write_caddyfile(rt: "Runtime") -> Path:
         ]
     else:
         lines += ['    handle /_hl/analytics/view {', '        respond 204', '    }']
-    # Expose only the node protocol to the direct HTTPS peer. Never trust
+    # Expose only the node protocol to the direct center peer. Never trust
     # forwarded headers for the source allowlist.
     center = rt.cfg.get("HL_ANALYTICS_CENTER_IP")
     if center:
-        if scheme != "https" or not rt.roles.get("umami"):
-            raise ValueError("analytics.center_ip requires HTTPS and roles.umami")
+        if not rt.roles.get("umami"):
+            raise ValueError("analytics.center_ip requires roles.umami")
         peer = ipaddress.ip_address(center)
         if "%" in center or peer.is_unspecified or peer.is_multicast:
             raise ValueError("Expected one direct analytics center IP")
         lines += [
             "    @analyticsCenter {",
             f"        remote_ip {peer}",
-            "        path /_hl/node/pair /_hl/node/sites /api/websites/*",
+            "        path /_hl/node/sites /api/websites/*",
             "        method GET POST PUT",
             "    }",
             "    handle @analyticsCenter {",
@@ -1933,7 +1933,6 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="HonLader-server 统一启动器 / Unified launcher")
     parser.add_argument("data_dir", type=Path, nargs="?",
                         help="数据目录（包含 config.yaml、secrets.env、data/；--restart/--stop/--status 可省略）")
-    parser.add_argument("--analytics-pair", action="store_true", help="生成一次性统计节点配对码（10 分钟内有效）")
     parser.add_argument("--bootstrap-only", action="store_true", help="仅初始化数据目录，不启动服务")
     parser.add_argument("--status", action="store_true", help="查看各服务健康状态")
     parser.add_argument("--reset-admin-password", action="store_true", help="重置 Console 管理员密码")
@@ -1953,10 +1952,6 @@ def main() -> None:
         _, args.data_dir = resolve_running(None)
 
     rt = Runtime(args.data_dir)
-    if args.analytics_pair:
-        import hl_analytics
-        print(hl_analytics.pair_code(rt.data))
-        return
     if args.bootstrap_only:
         rt.bootstrap()
         log("初始化完成")

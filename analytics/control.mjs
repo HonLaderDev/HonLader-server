@@ -1,6 +1,5 @@
 import { randomUUID, timingSafeEqual } from 'node:crypto';
-import { readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { renameSync, writeFileSync } from 'node:fs';
 
 const alias = /^[a-z][a-z0-9_-]{0,63}$/;
 const validOrigin = (origin) => {
@@ -31,27 +30,19 @@ function authorized(header, key) {
 
 // Management routes are never mounted on the browser collection endpoint.
 export function control(config, file, db) {
-  const pairFile = join(dirname(file), 'analytics-pair.json');
-  const manifest = () => ({
+  const manifest = (withToken = false) => ({
     id: config.nodeId, name: config.nodeName,
+    ...(withToken ? { token: config.token } : {}),
     sites: config.sites.map(({ id, key, name, orgId, origins, pages, managed, paused }) =>
       ({ id, key, name, orgId, origins, pages, managed, paused })),
   });
   let writing = false;
   return async (req, done) => {
-    const auth = req.headers.authorization;
-    if (req.url === '/_hl/node/pair' && req.method === 'POST') {
-      let pair;
-      try { pair = JSON.parse(readFileSync(pairFile, 'utf8')); } catch { return done(403); }
-      if (!(pair.expires > Date.now() / 1000) || !authorized(auth, pair.code)) return done(403);
-      // No await between checking and consuming the one-time code.
-      unlinkSync(pairFile);
-      return done(200, JSON.stringify({ ...manifest(), token: config.token, manager: config.manager }));
-    }
-    if (!authorized(auth, config.manager)) return done(403);
+    if (!authorized(req.headers.authorization, config.manager)) return done(403);
     if (req.url === '/_hl/node/sites' && req.method === 'GET') {
       await db.$queryRawUnsafe('SELECT 1');
-      return done(200, JSON.stringify(manifest()));
+      // Only the manager-authenticated direct-add handshake returns the read token.
+      return done(200, JSON.stringify(manifest(true)));
     }
     if (req.url !== '/_hl/node/sites' || !['POST', 'PUT'].includes(req.method)) return done(404);
     let text = '';

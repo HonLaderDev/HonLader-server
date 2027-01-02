@@ -14,7 +14,7 @@ test('reject bad origins, aliases and built-in keys', () => {
     assert.equal(validSite({ ...site, ...fields }), false);
   }
 });
-test('pair once, save immediately, protect owner and retain the website ID', async t => {
+test('direct add with manager secret, save immediately, protect owner and retain the website ID', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'hl-node-'));
   t.after(() => rmSync(dir, { recursive: true }));
   const file = join(dir, 'umami.json');
@@ -25,12 +25,12 @@ test('pair once, save immediately, protect owner and retain the website ID', asy
   const call = (method, route, key, payload) => run(Object.assign(Readable.from([JSON.stringify(payload ?? {})]),
     { method, url: '/_hl/node/' + route, headers: { authorization: 'Bearer ' + key } }),
     (status, data) => ({ status, data: data && JSON.parse(data) }));
-  const pair = join(dir, 'analytics-pair.json');
-  writeFileSync(pair, JSON.stringify({ code: 'test', expires: 1 }));
+  assert.equal((await call('GET', 'sites', 'reader')).status, 403);
   assert.equal((await call('POST', 'pair', 'test')).status, 403);
-  writeFileSync(pair, JSON.stringify({ code: 'test', expires: Date.now() / 1000 + 60 }));
-  assert.equal((await call('POST', 'pair', 'test')).data.id, 'east');
-  assert.equal((await call('POST', 'pair', 'test')).status, 403);
+  const direct = (await call('GET', 'sites', 'manager')).data;
+  assert.equal(direct.id, 'east');
+  assert.equal(direct.token, 'reader');
+  assert.equal(direct.manager, undefined);
   assert.equal((await call('POST', 'sites', 'reader', site)).status, 403);
   const first = (await call('POST', 'sites', 'manager', site)).data;
   assert.equal(first.manager, undefined);

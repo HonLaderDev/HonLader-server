@@ -81,15 +81,15 @@ class SharedUmamiTest(unittest.TestCase):
         self.assertNotIn("manager", local)
         self.assertTrue(local["sites"][-1]["paused"])
         self.assertEqual(local["sites"][-1]["id"], state["ids"]["news"])
-        self.assertEqual(len(analytics.pair_code(self.rt.data)), 48)
+        self.assertFalse((self.rt.data / "analytics-pair.json").exists())
 
-    def test_center_routes_require_https(self):
+    def test_center_routes_allow_http_and_https(self):
         self.rt.config_file.write_text("roles:\n  umami: true\nanalytics:\n  center_ip: 10.1.0.10\n")
         self.rt.load()
-        with self.assertRaises(ValueError):
-            write_caddyfile(self.rt)
-        self.rt.env["HONLADER_EXTERNAL_SCHEME"] = "https"
-        cfg = write_caddyfile(self.rt).read_text()
-        self.assertIn("remote_ip 10.1.0.10", cfg)
-        self.assertIn("path /_hl/node/pair /_hl/node/sites /api/websites/*", cfg)
-        self.assertIn("handle @analyticsCenter", cfg)
+        for scheme in ("http", "https"):
+            self.rt.env["HONLADER_EXTERNAL_SCHEME"] = scheme
+            cfg = write_caddyfile(self.rt).read_text()
+            self.assertIn("remote_ip 10.1.0.10", cfg)
+            self.assertIn("path /_hl/node/sites /api/websites/*", cfg)
+            self.assertNotIn("/_hl/node/pair", cfg)
+            self.assertIn("handle @analyticsCenter", cfg)

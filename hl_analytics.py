@@ -6,7 +6,6 @@ import re
 import secrets
 import subprocess
 import uuid
-import time
 from urllib.parse import urlparse
 
 PAGES = {
@@ -25,15 +24,6 @@ def private(path, value):
 
 def read(path, default):
     return json.loads(path.read_text()) if path.is_file() else default
-
-
-def pair_code(data):
-    state = read(data / "umami.json", {})
-    if not state.get("manager"):
-        raise ValueError("Start the upgraded Umami node before pairing")
-    code = secrets.token_hex(24)
-    private(data / "analytics-pair.json", {"code": code, "expires": int(time.time()) + 600})
-    return code
 
 
 def prepare(rt):
