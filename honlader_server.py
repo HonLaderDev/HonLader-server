@@ -218,7 +218,7 @@ brand:
   admin_lastname: Admin         # 管理员姓
   primary_color: "#5469d4"      # 登录页主色（浅色）
   primary_color_dark: "#2073c4" # 登录页主色（深色）
-  disable_watermark: true       # 关闭登录页 ZITADEL 水印
+  disable_watermark: true       # 关闭登录页 ZITADEL 水印（控制台水印默认开启，由 Console /instance/ui 控制）
   hide_login_name_suffix: true  # 隐藏登录名中的组织域名后缀
   logo:                         # 登录页 Logo 图片路径，留空则使用仓库 image.jpg
   icon:                         # 登录页图标/favicon 路径，留空则不上传
