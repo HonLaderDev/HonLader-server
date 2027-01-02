@@ -1,4 +1,5 @@
 // Bundle only the upstream Umami routes used on a node. No admin UI or generic proxy.
+import { control } from 'hl-control';
 import { createServer } from 'node:http';
 import { readFileSync } from 'node:fs';
 import { timingSafeEqual } from 'node:crypto';
@@ -63,6 +64,7 @@ if (process.argv.includes('--init')) {
   await db.$disconnect();
   process.exit(0);
 }
+const manage = control(config, process.env.HL_NODE_CONFIG, db);
 const endpoints = {
   stats: stats,
   'stats/series': series,
@@ -80,6 +82,7 @@ async function serve(req, res) {
     });
     res.end(data);
   };
+  if (req.url.startsWith('/_hl/node/')) return manage(req, done);
   const url = new URL(req.url, 'http://localhost');
   if (req.method === 'GET' && url.pathname === '/healthz') {
     await db.$queryRawUnsafe('SELECT 1');
@@ -103,8 +106,8 @@ async function serve(req, res) {
     } catch {
       return done(400);
     }
-    const site = sites.find((s) => s.key === event?.site);
-    if (!site || !site.origins.includes(req.headers.origin)) return done(403);
+    const site = config.sites.find((s) => s.key === event?.site);
+    if (!site || site.paused || !site.origins.includes(req.headers.origin)) return done(403);
     if (
       typeof event.page !== 'string' ||
       !site.pages.includes(event.page) ||
@@ -137,7 +140,7 @@ async function serve(req, res) {
   if (auth.length !== secret.length || !timingSafeEqual(auth, secret))
     return done(401);
   const [, websiteId, action] = match;
-  if (!sites.some((site) => site.id === websiteId)) return done(404);
+  if (!config.sites.some((site) => site.id === websiteId)) return done(404);
   for (const key of url.searchParams.keys())
     if (
       !['startAt', 'endAt', 'timezone', 'unit', 'type', 'limit'].includes(key)

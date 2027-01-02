@@ -11,5 +11,5 @@ if [[ ! -x node_modules/.bin/prisma ]]; then
   pnpm install --frozen-lockfile
 fi
 DATABASE_URL=postgresql://localhost/umami node_modules/.bin/prisma generate
-node_modules/.bin/esbuild --sourcefile=honlader-node.mjs --bundle --platform=node --packages=external --format=esm --tsconfig=tsconfig.json --outfile=honlader-node.next.mjs < "$dir/umami.mjs"
+node_modules/.bin/esbuild --sourcefile=honlader-node.mjs --alias:hl-control="$dir/control.mjs" --bundle --platform=node --packages=external --format=esm --tsconfig=tsconfig.json --outfile=honlader-node.next.mjs < "$dir/umami.mjs"
 mv honlader-node.next.mjs honlader-node.mjs

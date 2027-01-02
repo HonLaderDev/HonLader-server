@@ -33,7 +33,7 @@ class SharedUmamiTest(unittest.TestCase):
         first = analytics.read(path, {})
         self.assertEqual(len(set(first["ids"].values())), 4)
         self.assertEqual(path.stat().st_mode & 0o777, 0o600)
-        self.assertEqual(first["sites"][2]["origins"], ["http://localhost:8080"])
+        self.assertEqual(first["sites"][2]["origins"], ["http://localhost:3001", "http://localhost:8080"])
         analytics.prepare(rt)
         self.assertEqual(analytics.read(path, {})["ids"], first["ids"])
         manifest = analytics.read(Path(analytics.registry(rt, True)), [])
@@ -57,3 +57,39 @@ class SharedUmamiTest(unittest.TestCase):
         self.assertIn("handle /_hl/analytics/view", cfg)
         self.assertIn("header_up -Cookie", cfg)
         self.assertNotIn("/api/websites", cfg)
+
+    def test_shared_collector_only(self):
+        self.rt.config_file.write_text("analytics:\n  collector_port: 3100\n")
+        self.rt.load()
+        cfg = write_caddyfile(self.rt).read_text()
+        self.assertFalse(self.rt.roles["umami"])
+        self.assertIn("reverse_proxy 127.0.0.1:3100", cfg)
+        self.assertIn("header_up -Authorization", cfg)
+        self.assertNotIn("/_hl/node/", cfg)
+
+    @patch("hl_analytics.subprocess.run")
+    def test_restore_managed_sites(self, run):
+        run.return_value.returncode = 0
+        analytics.prepare(self.rt)
+        path = self.rt.data / "umami.json"
+        state = analytics.read(path, {})
+        state["managedSites"] = [{**self.custom, "key": "news", "paused": True}]
+        state["ids"]["news"] = "aaee16ef-88e2-4c9b-925c-42b9477ac715"
+        analytics.private(path, state)
+        analytics.prepare(self.rt)
+        local = analytics.read(self.rt.data / "analytics-local.json", {})
+        self.assertNotIn("manager", local)
+        self.assertTrue(local["sites"][-1]["paused"])
+        self.assertEqual(local["sites"][-1]["id"], state["ids"]["news"])
+        self.assertEqual(len(analytics.pair_code(self.rt.data)), 48)
+
+    def test_center_routes_require_https(self):
+        self.rt.config_file.write_text("roles:\n  umami: true\nanalytics:\n  center_ip: 10.1.0.10\n")
+        self.rt.load()
+        with self.assertRaises(ValueError):
+            write_caddyfile(self.rt)
+        self.rt.env["HONLADER_EXTERNAL_SCHEME"] = "https"
+        cfg = write_caddyfile(self.rt).read_text()
+        self.assertIn("remote_ip 10.1.0.10", cfg)
+        self.assertIn("path /_hl/node/pair /_hl/node/sites /api/websites/*", cfg)
+        self.assertIn("handle @analyticsCenter", cfg)

@@ -28,6 +28,7 @@ import base64
 import ctypes
 import glob
 import http.client
+import ipaddress
 import json
 import os
 import platform
@@ -54,6 +55,8 @@ REPO = Path(__file__).resolve().parent
 CONFIG_KEYS = {
     "stack.name": "HONLADER_STACK",
     "roles.umami": "HONLADER_ROLE_UMAMI",
+    "analytics.center_ip": "HL_ANALYTICS_CENTER_IP",
+    "analytics.collector_port": "HL_COLLECTOR_PORT",
     "analytics.port": "HL_UMAMI_PORT",
     "analytics.root": "HL_UMAMI_ROOT",
     "analytics.node_id": "HL_NODE_ID",
@@ -151,6 +154,15 @@ roles:
   mcp: false                # 本机托管远程 MCP 进程（仅 MCP 节点可单独开启）
   proxy: true               # 本机 Caddy 统一入口（所有 HTTP 服务通过一个端口对外）
   web: false                # 本机独立托管 Console Web 静态站点（需同时开启 proxy）
+
+# 统计节点可选配置，详见 analytics/README.md
+analytics:
+  node_id: local           # 跨主机配对前改成唯一 ID
+  name:                    # 控制台显示名称
+  port: 3100               # Umami 仅监听回环地址
+  sites:                   # 留空自动推导内置站点，纯业务节点填 none
+  collector_port:          # 同机第二套入口填主节点端口，保持该入口 umami 关闭
+  center_ip:               # 只在 HTTPS 统计节点上填直连中心 IP，默认不开放管理接口
 
 # 远端地址：对应角色设为 false 时必须填写（各设备使用同一份 config.yaml 与 secrets.env）
 endpoints:
@@ -544,10 +556,14 @@ def write_caddyfile(rt: "Runtime") -> Path:
     if analytics_only:
         bff_up = login_up = ""
         lines += ['    handle /_hl/analytics/ready {', '        respond 204', '    }']
-    if rt.roles.get("umami"):
+    # A separate web stack may share a collector on this host without starting another node.
+    collector = (e.get("HL_UMAMI_PORT") or "3100") if rt.roles.get("umami") else rt.cfg.get("HL_COLLECTOR_PORT")
+    if collector:
+        if not 1 <= int(collector) <= 65535:
+            raise ValueError("Invalid analytics collector port")
         lines += [
             "    handle /_hl/analytics/view {",
-            f"        reverse_proxy 127.0.0.1:{int(e.get('HL_UMAMI_PORT') or 3100)} {{",
+            f"        reverse_proxy 127.0.0.1:{int(collector)} {{",
             "            header_up X-HL-IP {remote_host}",
             "            header_up -Cookie",
             "            header_up -Authorization",
@@ -557,6 +573,28 @@ def write_caddyfile(rt: "Runtime") -> Path:
         ]
     else:
         lines += ['    handle /_hl/analytics/view {', '        respond 204', '    }']
+    # Expose only the node protocol to the direct HTTPS peer. Never trust
+    # forwarded headers for the source allowlist.
+    center = rt.cfg.get("HL_ANALYTICS_CENTER_IP")
+    if center:
+        if scheme != "https" or not rt.roles.get("umami"):
+            raise ValueError("analytics.center_ip requires HTTPS and roles.umami")
+        peer = ipaddress.ip_address(center)
+        if "%" in center or peer.is_unspecified or peer.is_multicast:
+            raise ValueError("Expected one direct analytics center IP")
+        lines += [
+            "    @analyticsCenter {",
+            f"        remote_ip {peer}",
+            "        path /_hl/node/pair /_hl/node/sites /api/websites/*",
+            "        method GET POST PUT",
+            "    }",
+            "    handle @analyticsCenter {",
+            f"        reverse_proxy 127.0.0.1:{int(collector)} {{",
+            "            header_up -Cookie",
+            "            header_up -Referer",
+            "        }",
+            "    }",
+        ]
     lines += account_routes(rt)
     if login_up:
         lines += [
@@ -1787,6 +1825,7 @@ def supervisor(rt: Runtime) -> None:
         if roles["console_bff"]:
             try:
                 console_grants["HL_ANALYTICS_NODES"] = hl_analytics.registry(rt, local_analytics)
+                console_grants["HL_ANALYTICS_MANAGED"] = str(rt.data / "analytics-managed.json")
             except (OSError, ValueError, TypeError):
                 log("统计节点配置无效，继续启动 Console")
                 console_grants["HL_ANALYTICS_NODES"] = ""
@@ -1894,6 +1933,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="HonLader-server 统一启动器 / Unified launcher")
     parser.add_argument("data_dir", type=Path, nargs="?",
                         help="数据目录（包含 config.yaml、secrets.env、data/；--restart/--stop/--status 可省略）")
+    parser.add_argument("--analytics-pair", action="store_true", help="生成一次性统计节点配对码（10 分钟内有效）")
     parser.add_argument("--bootstrap-only", action="store_true", help="仅初始化数据目录，不启动服务")
     parser.add_argument("--status", action="store_true", help="查看各服务健康状态")
     parser.add_argument("--reset-admin-password", action="store_true", help="重置 Console 管理员密码")
@@ -1913,6 +1953,10 @@ def main() -> None:
         _, args.data_dir = resolve_running(None)
 
     rt = Runtime(args.data_dir)
+    if args.analytics_pair:
+        import hl_analytics
+        print(hl_analytics.pair_code(rt.data))
+        return
     if args.bootstrap_only:
         rt.bootstrap()
         log("初始化完成")
