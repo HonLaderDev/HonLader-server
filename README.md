@@ -12,11 +12,11 @@ HonLader 本地/分布式运行器：一个 Python 文件管理 PostgreSQL、Red
 
 ## 登录 UI
 
-启用本机 login 角色时，只加载 [HonLader-login](https://github.com/HonLaderDev/HonLader-login) 的独立 Node 发布版。在 HonLader-server 目录执行以下准备工作，已有源码时跳过 clone。
+启用本机 login 角色时，只加载 [HonLader-login](https://github.com/HonLaderDev/HonLader-login) 的独立 Node 发布版。构建机使用 Node.js 24 和 pnpm 11.25.0。在 HonLader-server 目录执行以下准备工作，已有源码时跳过 clone。
 
 ```bash
 git clone https://github.com/HonLaderDev/HonLader-login.git ../HonLader-login
-(cd ../HonLader-login && npm ci && npm run build)
+(cd ../HonLader-login && pnpm install --frozen-lockfile && pnpm run build)
 ```
 
 启动器读取 `paths.login_dist` 下的 `current`。相对路径从 HonLader-server 的父目录解析。旧配置中的归档字段可删除，旧数据目录的解压文件不再使用。升级时先确认构建成功，再重启进程。缺少发布标记、构建 ID 或服务端入口会中止启动，不能回退到旧包。
@@ -253,3 +253,25 @@ Android/Termux 等内核可能不支持 SysVIPC。启动器会先探测 `shmget`
 - ZITADEL、Node.js（HonLader-login）
 - Console BFF 二进制与前端发布目录（由 `HonLader-console-bff` / `HonLader-console-web` 提供；前端原子发布见 `HonLader-console-web/scripts/release.sh`）
 - `openssl`、`curl`、`gcc`（仅在需要构建 SysVIPC 兼容库时）
+
+## 独立账号中心
+
+账号中心由同级仓库 HonLader-account-web 和 HonLader-account-bff 提供。前端使用 `./scripts/release.sh` 发布到 `dist/current`，Caddy 直接读取。后端是独立进程 `account-bff`，默认监听 `127.0.0.1:8083`，由启动器守护并写入独立日志。前端发布和后端更新均无需重新构建 Console。
+
+新版配置模板启用以下角色，升级旧配置时显式添加对应字段。
+
+```yaml
+roles:
+  account_bff: true
+  account_web: true
+  proxy: true
+network:
+  account_bff_port: 8083
+paths:
+  account_bff_root: HonLader-account-bff
+  account_web_dist: HonLader-account-web/dist
+```
+
+在本机开启 ZITADEL 时，启动器会在缺少 Account 配置时单独执行 Account 注册脚本。已存在的 `data/console-keys/account.json` 会迁移到 `data/account-keys/account.json`。Redis 键前缀为实例名加 `-account:`。升级后原门户会话需要重新建立，统一登录会话和 Console 会话互相独立。
+
+分机部署时，在入口机启用 `account_web` 和 `proxy`，关闭 `account_bff` 并设置 `endpoints.account_bff_url` 指向可信内网 API 根地址。后端机可单独启用 `account_bff`，关闭代理与其他角色，配置 Redis、身份服务内网地址、对外 issuer 以及独立的 `paths.account_config`。对外保持同源，跨机连接使用受保护网络。`/ui/account/auth/callback` 和 `/api/account/*` 由 Caddy 转给 Account BFF，`/ui/account/*` 其余请求交给静态站点。`/` 进入账号中心。独立 Console Web 节点无需启用 Account 角色。

@@ -54,6 +54,14 @@ class ProxyConfigTests(unittest.TestCase):
         self.assertIn("@mcp path /mcp", text)
         self.assertIn("reverse_proxy 127.0.0.1:9092", text)
 
+    def test_account_web_requires_proxy_without_keyerror(self):
+        self.rt.config_file.write_text(
+            "roles:\n  proxy: false\n  account_web: true\nnetwork:\n  domain: localhost\n"
+        )
+        with self.assertRaises(RuntimeError) as ctx:
+            self.rt.load()
+        self.assertIn("roles.account_web", str(ctx.exception))
+
     def test_proxy_only_node_uses_remote_endpoints(self):
         self.rt.config_file.write_text(
             "roles:\n  postgres: false\n  redis: false\n  zitadel: false\n  login: false\n"

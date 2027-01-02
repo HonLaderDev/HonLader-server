@@ -25,7 +25,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 ACTIONS = frozenset({"stack_status", "stack_logs", "stack_restart", "stack_stop"})
-SERVICES = ("postgres", "redis", "zitadel", "login", "console-bff", "mcp", "ops", "proxy", "web")
+SERVICES = ("postgres", "redis", "zitadel", "login", "console-bff", "account-bff", "mcp", "ops", "proxy", "web")
 MAX_BODY = 4096
 MAX_LOG_BYTES = 64 * 1024
 REDACT = re.compile(
@@ -77,6 +77,10 @@ class OpsAgent:
         services["console-bff"]["ready"] = http_ok(
             f"http://{bind}:{bff_port}/api/v1/health",
             headers={"Host": self.cfg.get("HONLADER_CANONICAL_HOST", "localhost:8080")})
+        if services["account-bff"]["enabled"]:
+            host = self.cfg.get("network.local_bind", "127.0.0.1")
+            port = self.cfg.get("network.account_bff_port", "8083")
+            services["account-bff"]["ready"] = http_ok(f"http://{host}:{port}/healthz")
         login_port = self.cfg.get("HONLADER_LOGIN_PORT", "3000")
         services["login"]["ready"] = http_ok(
             f"http://{bind}:{login_port}/ui/v2/login/healthy")

@@ -58,6 +58,8 @@ CONFIG_KEYS = {
     "roles.zitadel": "HONLADER_ROLE_ZITADEL",
     "roles.login": "HONLADER_ROLE_LOGIN",
     "roles.console_bff": "HONLADER_ROLE_CONSOLE_BFF",
+    "roles.account_bff": "HONLADER_ROLE_ACCOUNT_BFF",
+    "roles.account_web": "HONLADER_ROLE_ACCOUNT_WEB",
     "roles.ops": "HONLADER_ROLE_OPS",
     "roles.mcp": "HONLADER_ROLE_MCP",
     "roles.proxy": "HONLADER_ROLE_PROXY",
@@ -70,11 +72,13 @@ CONFIG_KEYS = {
     "endpoints.zitadel_external_url": "HONLADER_ZITADEL_EXTERNAL_URL",
     "endpoints.login_base_uri": "HONLADER_LOGIN_BASE_URI",
     "endpoints.console_bff_url": "HONLADER_CONSOLE_BFF_URL",
+    "endpoints.account_bff_url": "HONLADER_ACCOUNT_BFF_URL",
     "endpoints.mcp_url": "HONLADER_MCP_URL",
     "network.domain": "HONLADER_DOMAIN",
     "network.external_scheme": "HONLADER_EXTERNAL_SCHEME",
     "network.external_port": "HONLADER_EXTERNAL_PORT",
     "network.console_bff_port": "HONLADER_CONSOLE_BFF_PORT",
+    "network.account_bff_port": "HONLADER_ACCOUNT_BFF_PORT",
     "network.zitadel_port": "ZITADEL_PORT",
     "network.login_port": "HONLADER_LOGIN_PORT",
     "network.postgres_port": "HONLADER_PG_PORT",
@@ -86,6 +90,9 @@ CONFIG_KEYS = {
     "network.mcp_port": "HONLADER_MCP_PORT",
     "paths.console_bff_root": "CONSOLE_BFF_ROOT",
     "paths.console_web_dist": "CONSOLE_WEB_DIST",
+    "paths.account_bff_root": "ACCOUNT_BFF_ROOT",
+    "paths.account_web_dist": "ACCOUNT_WEB_DIST",
+    "paths.account_config": "ACCOUNT_CONFIG_FILE",
     "paths.login_dist": "HONLADER_LOGIN_DIST",
     "paths.mcp_root": "HONLADER_MCP_ROOT",
     "paths.caddy_binary": "HONLADER_CADDY_BINARY",
@@ -130,6 +137,8 @@ roles:
   zitadel: true             # 本机 ZITADEL
   login: true               # 本机 HonLader-login
   console_bff: true         # 本机 Console BFF
+  account_bff: true        # 账号中心 API 和 OIDC 回调
+  account_web: true        # 由统一入口直接托管账号中心前端
   ops: false                # 本机受控运维组件（仅回环地址，供 MCP 运维工具调度）
   mcp: false                # 本机托管远程 MCP 进程（仅 MCP 节点可单独开启）
   proxy: true               # 本机 Caddy 统一入口（所有 HTTP 服务通过一个端口对外）
@@ -145,6 +154,7 @@ endpoints:
   zitadel_external_url:     # ZITADEL 对外 issuer，例 http://10.0.0.1:8080
   login_base_uri:           # HonLader-login 基地址，例 http://10.0.0.3:3000/ui/v2/login/
   console_bff_url:          # Console BFF 对外地址，例 http://10.0.0.4:8080
+  account_bff_url:          # 异机部署时的账号中心内网地址
   mcp_url:                  # 远程 MCP 上游地址，例 http://10.0.0.5:9092（仅 proxy 分机转发 /mcp 时需要）
 
 # 网络与端口：同机启动多个实例时，每个实例必须使用不同端口
@@ -154,6 +164,7 @@ network:
   external_scheme: http          # 对外协议：本地 http；公网 https（自动申请证书，本机用 tls internal）
   external_port: 8080           # 统一对外入口端口（OIDC issuer 端口；公网 https 可用 443）
   console_bff_port: 8082        # Console BFF 内部端口（留空且 proxy: false 时同 external_port）
+  account_bff_port: 8083        # 账号中心独立端口
   zitadel_port: 8081            # ZITADEL 内部端口，仅本机访问
   login_port: 3000              # HonLader-login 内部端口，仅本机访问
   postgres_port: 5432           # 本实例 PostgreSQL 端口
@@ -168,6 +179,9 @@ network:
 paths:
   console_bff_root:             # Console BFF 源码目录，默认 ../HonLader-console-bff
   console_web_dist:             # 前端原子发布目录，默认 ../HonLader-console-web/dist
+  account_bff_root:            # 默认 ../HonLader-account-bff
+  account_web_dist:            # 默认 ../HonLader-account-web/dist
+  account_config:              # 默认运行目录 data/account-keys/account.json
   login_dist:                   # 默认 ../HonLader-login/dist，使用 current 发布版
   mcp_root:                     # 远程 MCP 源码目录，默认 ../HonLader-mcp
   caddy_binary:                 # Caddy 可执行文件路径，默认 <数据目录>/bin/caddy（缺失时自动下载）
@@ -385,6 +399,69 @@ def ensure_caddy(rt: "Runtime") -> Path:
     return local
 
 
+def account_routes(rt: "Runtime") -> list[str]:
+    """Keep the callback and personal API out of both SPA and Console fallbacks."""
+    e = rt.env
+    if not rt.roles.get("account_web") and not rt.roles.get("account_bff") and not e.get("HONLADER_ACCOUNT_BFF_URL"):
+        return []
+    if rt.roles.get("account_bff"):
+        upstream = f"{e['HONLADER_LOCAL_BIND']}:{e['HONLADER_ACCOUNT_BFF_PORT']}"
+    else:
+        upstream = e.get("HONLADER_ACCOUNT_BFF_URL", "").rstrip("/")
+        parsed = urllib.request.urlparse(upstream)
+        if (parsed.scheme not in ("http", "https") or not parsed.hostname or parsed.username
+                or parsed.path or parsed.query or parsed.fragment):
+            raise RuntimeError("Account Web 需要本机 account_bff 或 endpoints.account_bff_url")
+    issuer = e["HONLADER_ZITADEL_EXTERNAL_URL"].rstrip("/")
+    origin = urllib.request.urlparse(issuer)
+    paths = "/api/account/* /ui/account/auth/callback"
+    if rt.roles.get("account_web"):
+        paths += " / /ui/account /ui/account/*"
+    lines = [
+        f"    @account path {paths}",
+        "    handle @account {",
+        "        route {",
+        "            @alternate {",
+        f"                not host {origin.hostname}",
+        "            }",
+        f"            redir @alternate {issuer}{{uri}} 308",
+        "            @personal path /api/account/* /ui/account/auth/callback",
+        f"            reverse_proxy @personal {upstream}",
+    ]
+    if rt.roles.get("account_web"):
+        dist = Path(e["ACCOUNT_WEB_DIST"]) / "current"
+        if not (dist / "index.html").is_file():
+            raise RuntimeError(f"缺少 Account Web 发布目录 {dist}，请执行 scripts/release.sh")
+        lines += [
+            "            @entry path / /ui/account",
+            "            redir @entry /ui/account/ 302",
+            "            header {",
+            '                Cache-Control "private, no-store"',
+            '                X-Content-Type-Options "nosniff"',
+            '                X-Frame-Options "DENY"',
+            '                Referrer-Policy "no-referrer"',
+            '                Content-Security-Policy "default-src \'self\'; object-src \'none\'; base-uri \'none\'; frame-ancestors \'none\'; form-action \'self\'"',
+            "            }",
+            f'            root * "{dist}"',
+            "            uri strip_prefix /ui/account",
+            "            try_files {path} /index.html",
+            "            file_server",
+        ]
+    lines += ["        }", "    }"]
+    # The browser must be able to complete SSO while Console is being deployed.
+    identity = e.get("HONLADER_ZITADEL_API_URL", "").rstrip("/")
+    if identity:
+        lines += [
+            "    @identity path /.well-known/openid-configuration /oauth/v2/* /oidc/v1/* /assets/v1/*",
+            "    handle @identity {",
+            f"        reverse_proxy {identity} {{",
+            f"            header_up Host {origin.netloc}",
+            "        }",
+            "    }",
+        ]
+    return lines
+
+
 def write_caddyfile(rt: "Runtime") -> Path:
     """按当前配置生成单端口 Caddyfile；Host 头原样透传，/mcp 支持流式响应，独立 Web 由 Caddy 静态托管。"""
     e = rt.env
@@ -420,12 +497,13 @@ def write_caddyfile(rt: "Runtime") -> Path:
             raise RuntimeError(f"roles.web 开启时缺少前端发布目录 {web_dist}/index.html")
         if not rt.roles["proxy"]:
             raise RuntimeError("roles.web 需要同时开启 roles.proxy（由 Caddy 静态托管 Web）")
-    elif not bff_up:
+    elif not bff_up and not rt.roles.get("account_web"):
         raise RuntimeError("roles.proxy 开启时必须在本机运行 console_bff 或配置 endpoints.console_bff_url")
 
     lines = ["{", "    admin off", "}", "", site + " {"]
     if tls_directive:
         lines.append("    " + tls_directive)
+    lines += account_routes(rt)
     if login_up:
         lines += [
             "    @login path /ui/v2/login*",
@@ -463,6 +541,8 @@ def write_caddyfile(rt: "Runtime") -> Path:
             "        file_server",
             "    }",
         ]
+    if rt.roles.get("account_web") and not rt.roles.get("console_bff") and not rt.cfg.get("HONLADER_CONSOLE_BFF_URL"):
+        bff_up = ""
     if bff_up and (not web_static or rt.roles["console_bff"]):
         lines += [
             "    handle {",
@@ -471,7 +551,7 @@ def write_caddyfile(rt: "Runtime") -> Path:
             "        }",
             "    }",
         ]
-    elif web_static:
+    elif web_static or rt.roles.get("account_web"):
         lines += ["    handle {", '        respond "Not found" 404', "    }"]
     lines.append("}")
     rt.run_dir.mkdir(parents=True, exist_ok=True)
@@ -569,10 +649,14 @@ class Runtime:
         self.login_dist = self._resolve_path(cfg.get("HONLADER_LOGIN_DIST"), REPO.parent / "HonLader-login" / "dist")
         self.roles = {name: cfg.get(f"HONLADER_ROLE_{name.upper()}", "true").lower() == "true"
                       for name in ("postgres", "redis", "zitadel", "login", "console_bff")}
+        for role in ("account_bff", "account_web"):
+            self.roles[role] = cfg.get("HONLADER_ROLE_" + role.upper(), "false").lower() == "true"
         self.roles["ops"] = cfg.get("HONLADER_ROLE_OPS", "false").lower() == "true"
         self.roles["mcp"] = cfg.get("HONLADER_ROLE_MCP", "false").lower() == "true"
         self.roles["proxy"] = cfg.get("HONLADER_ROLE_PROXY", "true").lower() == "true"
         self.roles["web"] = cfg.get("HONLADER_ROLE_WEB", "false").lower() == "true"
+        if self.roles["account_web"] and not self.roles["proxy"]:
+            raise RuntimeError("roles.account_web 需要开启 roles.proxy")
 
         domain = cfg.get("HONLADER_DOMAIN", "localhost")
         bind = cfg.get("HONLADER_LOCAL_BIND", "127.0.0.1")
@@ -622,7 +706,11 @@ class Runtime:
             self.roles[k] for k in ("postgres", "redis", "zitadel", "login", "console_bff", "mcp", "ops", "web"))
         web_only = self.roles["web"] and not any(
             self.roles[k] for k in ("postgres", "redis", "zitadel", "login", "console_bff", "mcp", "ops"))
-        if login_only:
+        account_only = self.roles["account_bff"] and not any(
+            self.roles[k] for k in ("console_bff", "zitadel", "login", "mcp"))
+        if account_only:
+            required = {"endpoints.redis_host": redis_host, "endpoints.zitadel_api_url": zitadel_api}
+        elif login_only:
             required = {"endpoints.zitadel_api_url": zitadel_api}
         elif proxy_only:
             required = {
@@ -662,6 +750,14 @@ class Runtime:
             "HONLADER_EXTERNAL_SCHEME": scheme,
             "HONLADER_EXTERNAL_PORT": ext_port,
             "HONLADER_CONSOLE_BFF_PORT": bff_port,
+            "HONLADER_ACCOUNT_BFF_PORT": cfg.get("HONLADER_ACCOUNT_BFF_PORT", "8083"),
+            "HONLADER_ACCOUNT_BFF_URL": cfg.get("HONLADER_ACCOUNT_BFF_URL", ""),
+            "ACCOUNT_BFF_ROOT": str(self._resolve_path(
+                cfg.get("ACCOUNT_BFF_ROOT"), REPO.parent / "HonLader-account-bff")),
+            "ACCOUNT_WEB_DIST": str(self._resolve_path(
+                cfg.get("ACCOUNT_WEB_DIST"), REPO.parent / "HonLader-account-web" / "dist")),
+            "ACCOUNT_CONFIG_FILE": str(self._resolve_path(
+                cfg.get("ACCOUNT_CONFIG_FILE"), self.data / "account-keys" / "account.json")),
             "HONLADER_CANONICAL_HOST": canonical,
             "ZITADEL_PORT": zitadel_port,
             "HONLADER_LOGIN_PORT": login_port,
@@ -868,7 +964,7 @@ class Runtime:
         if not valid:
             raise RuntimeError(
                 f"缺少完整的 HonLader-login 发布版 {self.login_dist}/current，"
-                "请在 HonLader-login 执行 npm ci && npm run build，或检查 paths.login_dist")
+                "请在 HonLader-login 执行 pnpm install --frozen-lockfile && pnpm run build，或检查 paths.login_dist")
         return release
 
     def login_env(self) -> dict[str, str]:
@@ -1118,6 +1214,11 @@ class Runtime:
         bff_internal = f"http://{e['HONLADER_LOCAL_BIND']}:{e['HONLADER_CONSOLE_BFF_PORT']}"
         print(f"Console BFF 内部 {bff_internal}: "
               f"{'OK' if http_ok(bff_internal + '/api/v1/health', headers={'Host': e['HONLADER_CANONICAL_HOST']}) else 'DOWN'}")
+        if self.roles["account_bff"]:
+            account_url = f"http://{e['HONLADER_LOCAL_BIND']}:{e['HONLADER_ACCOUNT_BFF_PORT']}"
+            probe("Account BFF", account_url, http_ok(account_url + "/healthz"))
+        if self.roles["account_web"]:
+            print(f"Account Web: {entry}/ui/account/")
         login_check = f"http://{e['HONLADER_LOCAL_BIND']}:{e['HONLADER_LOGIN_PORT']}/ui/v2/login/ready"
         print(f"HonLader-login 内部 {e['HONLADER_LOGIN_PORT']}: "
               f"{'OK' if http_ok(login_check) else 'DOWN'}")
@@ -1129,7 +1230,7 @@ class Runtime:
                   f"{'OK' if tcp_ok(e['HONLADER_MCP_HOST'], int(e['HONLADER_MCP_PORT'])) else 'DOWN'}")
             print(f"MCP 公开地址: {e.get('CONSOLE_MCP_PUBLIC_URL', '')}")
         if self.roles.get("proxy"):
-            probe = f"{entry}/ui/console" if self.roles.get("web") else f"{entry}/api/v1/health"
+            probe = f"{entry}/ui/account/" if self.roles.get("account_web") else (f"{entry}/ui/console" if self.roles.get("web") else f"{entry}/api/v1/health")
             healthy = http_ok(probe, insecure=(scheme == "https"))
             print(f"统一入口 (Caddy) {entry}: {'OK' if healthy else 'DOWN'}")
             if self.roles.get("web"):
@@ -1319,7 +1420,7 @@ def supervisor(rt: Runtime) -> None:
     login_release = rt.login_release() if roles["login"] else None
     if login_release is not None:
         rt.login_env()  # Fail before launching any dependencies.
-    active = [name for name in ("postgres", "redis", "zitadel", "login", "console-bff", "ops", "mcp", "proxy", "web")
+    active = [name for name in ("postgres", "redis", "zitadel", "login", "console-bff", "account-bff", "account-web", "ops", "mcp", "proxy", "web")
               if roles.get(name.replace("-", "_"), False)]
     if roles["web"] and not roles["proxy"]:
         raise RuntimeError("roles.web 需要同时开启 roles.proxy（由 Caddy 静态托管 Web）")
@@ -1389,6 +1490,23 @@ def supervisor(rt: Runtime) -> None:
             run(["go", "build", "-v", "-o", "bin/console-bff", "./cmd/server"], cwd=root)
         return [str(binary)]
 
+    def account_service() -> Service:
+        root = Path(e["ACCOUNT_BFF_ROOT"])
+        binary = root / "bin" / "account-bff"
+        if not binary.is_file():
+            run(["go", "build", "-o", "bin/account-bff", "./cmd/account-bff"], cwd=root)
+        # Pass only the personal application's configuration to this child.
+        env = {
+            "PATH": os.environ.get("PATH", ""),
+            "ACCOUNT_OIDC_ISSUER": e["HONLADER_ZITADEL_EXTERNAL_URL"],
+            "ACCOUNT_ZITADEL_UPSTREAM": e["HONLADER_ZITADEL_API_URL"],
+            "ACCOUNT_LISTEN_ADDR": f"{e['HONLADER_LOCAL_BIND']}:{e['HONLADER_ACCOUNT_BFF_PORT']}",
+            "ACCOUNT_CONFIG_FILE": e["ACCOUNT_CONFIG_FILE"],
+            "ACCOUNT_REDIS_ADDR": f"{e['HONLADER_REDIS_HOST']}:{e['HONLADER_REDIS_PORT']}",
+            "ACCOUNT_REDIS_KEY_PREFIX": f"{e['HONLADER_STACK']}-account:",
+        }
+        return create_with_env("account-bff", [str(binary)], root, env)
+
     def ops_cmd() -> list[str]:
         return [sys.executable, str(REPO / "honlader_ops.py"), str(rt.root)]
 
@@ -1446,6 +1564,7 @@ def supervisor(rt: Runtime) -> None:
         "redis": lambda: create("redis", redis_cmd(), rt.root),
         "zitadel": lambda: create("zitadel", zitadel_cmd(), rt.root),
         "login": login_service,
+        "account-bff": account_service,
         "console-bff": lambda: create("console-bff", bff_cmd(), Path(e["CONSOLE_BFF_ROOT"])),
         "ops": lambda: create_with_env("ops", ops_cmd(), rt.root, ops_env()),
         "mcp": lambda: create_with_env("mcp", mcp_cmd(), Path(e["HONLADER_MCP_ROOT"]), mcp_env()),
@@ -1549,6 +1668,27 @@ def supervisor(rt: Runtime) -> None:
             wait_until("HonLader-login", lambda: http_ok(
                 f"http://{e['HONLADER_LOCAL_BIND']}:{e['HONLADER_LOGIN_PORT']}/ui/v2/login/ready"), 60, abort=restart_event)
 
+        if roles["account_bff"]:
+            wait_remote_redis()
+            wait_remote_zitadel()
+            key_file = Path(e["ACCOUNT_CONFIG_FILE"])
+            if not key_file.is_file():
+                if not roles["zitadel"]:
+                    raise RuntimeError(f"请先部署 Account 客户端配置 {key_file}")
+                root = Path(e["ACCOUNT_BFF_ROOT"])
+                run([sys.executable, "-B", "scripts/setup-account.py"], cwd=root, env={
+                    "PATH": os.environ.get("PATH", ""),
+                    "HONLADER_RUNTIME_ROOT": str(rt.root),
+                    "ACCOUNT_CONFIG_FILE": str(key_file),
+                    "ACCOUNT_OIDC_ISSUER": e["HONLADER_ZITADEL_EXTERNAL_URL"],
+                    "ACCOUNT_ZITADEL_SETUP_URL": e["HONLADER_ZITADEL_API_URL"],
+                    "ACCOUNT_PROJECT_ID": rt.psql_query("zitadel", "SELECT iam_project_id FROM projections.instances LIMIT 1"),
+                })
+            addr = f"{e['HONLADER_LOCAL_BIND']}:{e['HONLADER_ACCOUNT_BFF_PORT']}"
+            log(f"启动 Account BFF {addr}")
+            builders["account-bff"]().start()
+            wait_until("Account BFF", lambda: http_ok(f"http://{addr}/healthz"), 60, abort=restart_event)
+
         if roles["console_bff"]:
             wait_remote_pg()
             wait_remote_redis()
@@ -1575,7 +1715,7 @@ def supervisor(rt: Runtime) -> None:
             entry = f"{scheme}://{e['HONLADER_DOMAIN']}" + ("" if default_port else f":{ext}")
             log(f"启动统一入口 Caddy {entry}")
             builders["proxy"]().start()
-            probe = f"{entry}/ui/console" if roles["web"] else f"{entry}/api/v1/health"
+            probe = f"{entry}/ui/account/" if roles["account_web"] else (f"{entry}/ui/console" if roles["web"] else f"{entry}/api/v1/health")
             wait_until("统一入口 Caddy", lambda: http_ok(
                 probe, insecure=(scheme == "https")), 60, abort=restart_event)
 
