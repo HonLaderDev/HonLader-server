@@ -54,6 +54,19 @@ class ProxyConfigTests(unittest.TestCase):
         self.assertIn("@mcp path /mcp", text)
         self.assertIn("reverse_proxy 127.0.0.1:9092", text)
 
+    def test_account_wallpaper_origins_only_allow_images(self):
+        self._load("roles:\n  account_web: true\n  account_bff: true\n")
+        dist = self.rt.root / "account"
+        (dist / "current").mkdir(parents=True)
+        (dist / "current" / "index.html").write_text("<html></html>")
+        self.rt.env["ACCOUNT_WEB_DIST"] = str(dist)
+        text = write_caddyfile(self.rt).read_text()
+        policy = next(line for line in text.splitlines() if 'Content-Security-Policy' in line)
+        self.assertIn("default-src 'self'; img-src 'self' https://www.loliapi.com/acg/", policy)
+        self.assertIn("https://eo-img.loliapi.com/i/", policy)
+        self.assertNotIn("*", policy)
+        self.assertIn('Referrer-Policy "no-referrer"', text)
+
     def test_account_web_requires_proxy_without_keyerror(self):
         self.rt.config_file.write_text(
             "roles:\n  proxy: false\n  account_web: true\nnetwork:\n  domain: localhost\n"
