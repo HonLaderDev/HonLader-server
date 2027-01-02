@@ -51,7 +51,6 @@ python3 honlader_server.py <数据目录> --bootstrap-only
 <数据目录>/
 ├── config.yaml       # 统一非敏感配置（中文注释）
 ├── secrets.env       # 敏感配置（chmod 600，禁止提交 Git）
-├── bin/caddy         # 自动下载或手动放置的 Caddy（可选）
 └── data/
     ├── pg/           # PostgreSQL PGDATA（仅本机运行 PostgreSQL 时使用）
     ├── redis/        # Redis 数据
@@ -113,7 +112,7 @@ paths:
   console_web_dist:           # 留空默认 ../HonLader-console-web/dist
   login_dist:                 # 默认 ../HonLader-login/dist，包含 current 发布版
   mcp_root:                   # 默认 ../HonLader-mcp
-  caddy_binary:               # 默认 <数据目录>/bin/caddy，缺失时下载官方静态二进制
+  caddy_binary:               # 默认使用系统 PATH 中的 caddy，缺失时自动安装到 /usr/local/bin
 
 mcp:
   public_url:                 # 留空自动推导为 <issuer>/mcp（本地 HTTP 与公网 HTTPS 均走 Caddy）
@@ -154,7 +153,7 @@ postgres:
 | `/ui/console*` | 静态 Web | 仅 `roles.web` 节点，托管 `dist/current` |
 | 其余路径 | Console BFF | 由 BFF 继续反代 ZITADEL 协议与管理 API；独立 Web 节点返回 404 |
 
-受控运维组件 `127.0.0.1:9091` 不挂到公网入口，只由 BFF 调度。Caddy 按 `paths.caddy_binary` → 系统 `PATH` → 官方静态二进制自动下载的顺序定位；本地证书与配置写入 `data/caddy-home`，不污染系统目录。
+受控运维组件 `127.0.0.1:9091` 不挂到公网入口，只由 BFF 调度。Caddy 使用系统安装的二进制：优先 `paths.caddy_binary`，其次系统 `PATH`（`caddy`），缺失时自动下载安装到 `/usr/local/bin/caddy`，不再在数据目录保存副本；本地证书与配置仍写入 `data/caddy-home`。
 
 - **本地 HTTP**：`external_scheme: http`、`external_port: 8080`，issuer 保持 `http://localhost:8080`，MCP 走 `http://localhost:8080/mcp`。
 - **公网 HTTPS**：`external_scheme: https`、`domain: auth.example.com`、`external_port: 443`，Caddy 自动申请证书；issuer、`CONSOLE_MCP_BASE_URL`、`CONSOLE_MCP_PUBLIC_URL` 与 Origin 白名单统一推导。本地 HTTPS 测试（如 `localhost:8443`）使用 `tls internal` 自签证书。

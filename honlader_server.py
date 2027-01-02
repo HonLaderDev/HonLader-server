@@ -184,7 +184,7 @@ paths:
   account_config:              # 默认运行目录 data/account-keys/account.json
   login_dist:                   # 默认 ../HonLader-login/dist，使用 current 发布版
   mcp_root:                     # 远程 MCP 源码目录，默认 ../HonLader-mcp
-  caddy_binary:                 # Caddy 可执行文件路径，默认 <数据目录>/bin/caddy（缺失时自动下载）
+  caddy_binary:                 # Caddy 可执行文件路径，默认使用系统 PATH 中的 caddy（缺失时自动安装到 /usr/local/bin）
 
 # 远程 MCP：仅 roles.mcp: true 时生效；留空按 <issuer>/mcp 推导并统一走 Caddy 代理
 mcp:
@@ -365,38 +365,42 @@ def build_shim() -> Path:
 
 
 def ensure_caddy(rt: "Runtime") -> Path:
-    """优先使用配置的 Caddy，其次系统 PATH，最后下载官方静态二进制到数据目录。"""
+    """定位系统 Caddy：显式配置优先，其次系统 PATH，缺失时下载安装到系统目录。"""
     explicit = rt.cfg.get("HONLADER_CADDY_BINARY") or os.environ.get("HONLADER_CADDY_BINARY")
     if explicit:
         path = Path(explicit).expanduser()
         if not path.is_file():
             raise RuntimeError(f"找不到 Caddy 可执行文件 {path}")
         return path
-    local = rt.root / "bin" / "caddy"
-    if local.is_file():
-        return local
     found = shutil.which("caddy")
     if found:
         return Path(found)
+    system_dir = Path("/usr/local/bin")
+    target = system_dir / "caddy"
+    if not os.access(system_dir, os.W_OK):
+        raise RuntimeError(
+            "系统 PATH 中找不到 Caddy，且无法写入 /usr/local/bin；"
+            "请先安装系统 Caddy（apt install caddy 或官方安装脚本），"
+            "或设置 paths.caddy_binary 指向可执行文件"
+        )
     arch = {"x86_64": "amd64", "amd64": "amd64", "aarch64": "arm64", "arm64": "arm64"}.get(
         platform.machine().lower(), "")
     os_name = {"linux": "linux", "darwin": "darwin", "windows": "windows"}.get(
         platform.system().lower(), "")
     if not arch or not os_name:
-        raise RuntimeError(f"不支持自动下载 Caddy 的平台: {platform.system()} {platform.machine()}")
+        raise RuntimeError(f"不支持自动安装 Caddy 的平台: {platform.system()} {platform.machine()}")
     url = f"https://caddyserver.com/api/download?os={os_name}&arch={arch}"
-    local.parent.mkdir(parents=True, exist_ok=True)
-    tmp = local.with_name(local.name + ".download")
-    log(f"下载 Caddy: {url}")
+    tmp = target.with_name(target.name + ".download")
+    log(f"安装系统 Caddy 到 {target}: {url}")
     try:
         with urllib.request.urlopen(url, timeout=30) as resp, tmp.open("wb") as fh:
             shutil.copyfileobj(resp, fh)
     except Exception:
         tmp.unlink(missing_ok=True)
-        raise RuntimeError(f"Caddy 下载失败，请手动放置可执行文件到 {local} 或设置 paths.caddy_binary")
+        raise RuntimeError(f"Caddy 安装失败，请手动安装系统 Caddy 或设置 paths.caddy_binary")
     os.chmod(tmp, 0o755)
-    tmp.replace(local)
-    return local
+    tmp.replace(target)
+    return target
 
 
 def account_routes(rt: "Runtime") -> list[str]:

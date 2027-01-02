@@ -1,8 +1,9 @@
+import shutil
 import tempfile
 import unittest
 from pathlib import Path
 
-from honlader_server import CONFIG_KEYS, CONFIG_TEMPLATE, Runtime, write_caddyfile
+from honlader_server import CONFIG_KEYS, CONFIG_TEMPLATE, Runtime, ensure_caddy, write_caddyfile
 
 
 class ProxyConfigTests(unittest.TestCase):
@@ -226,6 +227,31 @@ class BrandingApplyTests(unittest.TestCase):
             self.assertEqual(body["text"], "Created in HonLader.")
             self.assertEqual(body["button_text"], "Finish")
         self.assertTrue((self.rt.data / "brand.applied").is_file())
+
+
+class CaddyBinaryTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.rt = Runtime(Path(tmp.name))
+
+    def test_system_path_wins_over_data_dir_copy(self):
+        local = self.rt.root / "bin" / "caddy"
+        local.parent.mkdir(parents=True)
+        local.write_bytes(b"stale")
+        orig_which = shutil.which
+        shutil.which = lambda name: "/usr/bin/caddy" if name == "caddy" else None
+        self.addCleanup(setattr, shutil, "which", orig_which)
+        self.assertEqual(ensure_caddy(self.rt), Path("/usr/bin/caddy"))
+
+    def test_explicit_binary_wins_over_system_path(self):
+        explicit = self.rt.root / "custom-caddy"
+        explicit.write_bytes(b"custom")
+        self.rt.cfg["HONLADER_CADDY_BINARY"] = str(explicit)
+        orig_which = shutil.which
+        shutil.which = lambda name: "/usr/bin/caddy" if name == "caddy" else None
+        self.addCleanup(setattr, shutil, "which", orig_which)
+        self.assertEqual(ensure_caddy(self.rt), explicit)
 
 
 if __name__ == "__main__":
