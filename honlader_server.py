@@ -514,6 +514,20 @@ def write_caddyfile(rt: "Runtime") -> Path:
         '        respond "Not found" 404',
         "    }",
     ]
+    # 默认头像直接使用品牌图片（HonLader-server/image.jpg 或配置的 brand.logo），
+    # 供登录页与用户中心共用，避免按用户名生成首字母头像。
+    default_avatar = Path(e.get("HONLADER_BRAND_LOGO") or (REPO / "image.jpg"))
+    if default_avatar.is_file():
+        lines += [
+            "    handle /default-avatar.jpg {",
+            f"        root * {default_avatar.parent}",
+            f"        rewrite * /{default_avatar.name}",
+            '        header {',
+            '            Cache-Control "public, max-age=3600"',
+            "        }",
+            "        file_server",
+            "    }",
+        ]
     lines += account_routes(rt)
     if login_up:
         lines += [

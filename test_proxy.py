@@ -34,6 +34,15 @@ class ProxyConfigTests(unittest.TestCase):
         self.assertIn("reverse_proxy 127.0.0.1:8082", text)
         self.assertNotIn("@mcp", text)
 
+    def test_default_avatar_serves_brand_image(self):
+        self._load("  console_bff_port: 8082\nroles:\n  account_bff: true\n")
+        text = write_caddyfile(self.rt).read_text(encoding="utf-8")
+        route = "handle /default-avatar.jpg {"
+        self.assertIn(route, text)
+        self.assertIn(f"root * {Path(__file__).resolve().parent}", text)
+        self.assertIn("rewrite * /image.jpg", text)
+        self.assertLess(text.index(route), text.index("@account path"))
+
     def test_console_auth_callback_precedes_static_fallback(self):
         self._load("  console_bff_port: 8082\nroles:\n  web: true\n")
         dist = self.rt.root / "console"
