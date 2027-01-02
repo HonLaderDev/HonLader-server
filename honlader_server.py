@@ -446,7 +446,7 @@ def account_routes(rt: "Runtime") -> list[str]:
             '                X-Content-Type-Options "nosniff"',
             '                X-Frame-Options "DENY"',
             '                Referrer-Policy "no-referrer"',
-            '                Content-Security-Policy "default-src \'self\'; img-src \'self\' https://www.loliapi.com/acg/ https://eo-img.loliapi.com/i/ https://eo-img.mint.ac.cn/i/ https://eo-img.iloli.love/i/ https://eo-img.20240828.xyz/i/ https://eo-img.544521.xyz/i/; object-src \'none\'; base-uri \'none\'; frame-ancestors \'none\'; form-action \'self\'"',
+            '                Content-Security-Policy "default-src \'self\'; img-src \'self\' blob: https://www.loliapi.com/acg/ https://eo-img.loliapi.com/i/ https://eo-img.mint.ac.cn/i/ https://eo-img.iloli.love/i/ https://eo-img.20240828.xyz/i/ https://eo-img.544521.xyz/i/; object-src \'none\'; base-uri \'none\'; frame-ancestors \'none\'; form-action \'self\'"',
             "            }",
             f'            root * "{dist}"',
             "            uri strip_prefix /ui/account",

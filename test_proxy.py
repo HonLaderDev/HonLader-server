@@ -99,7 +99,7 @@ class ProxyConfigTests(unittest.TestCase):
         self.rt.env["ACCOUNT_WEB_DIST"] = str(dist)
         text = write_caddyfile(self.rt).read_text()
         policy = next(line for line in text.splitlines() if 'Content-Security-Policy' in line)
-        self.assertIn("default-src 'self'; img-src 'self' https://www.loliapi.com/acg/", policy)
+        self.assertIn("default-src 'self'; img-src 'self' blob: https://www.loliapi.com/acg/", policy)
         self.assertIn("https://eo-img.loliapi.com/i/", policy)
         self.assertNotIn("*", policy)
         self.assertIn('Referrer-Policy "no-referrer"', text)
