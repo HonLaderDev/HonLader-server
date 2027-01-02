@@ -1137,6 +1137,20 @@ class Runtime:
                     run(["curl", "-fsS", "-X", "POST", base + path,
                          "-H", f"Authorization: Bearer {pat}", "-F", f"file=@{asset}"])
         self._admin_request("POST", "/admin/v1/policies/label/_activate")
+        # 清除 ZITADEL 默认隐私策略中的 zitadel.com/docs 链接，避免 Console 展示上游品牌。
+        # Clear upstream docs link from the default privacy policy so Console shows no ZITADEL branding.
+        try:
+            privacy = self._admin_request("GET", "/admin/v1/policies/privacy").get("policy", {})
+            docs = privacy.get("docsLink", "")
+            if docs and "zitadel.com" in docs.lower():
+                self._admin_request("PUT", "/admin/v1/policies/privacy", {
+                    "supportEmail": privacy.get("supportEmail", ""),
+                    "docsLink": "",
+                    "touLink": privacy.get("touLink", ""),
+                    "privacyLink": privacy.get("privacyLink", ""),
+                })
+        except (urllib.error.URLError, OSError, ValueError) as exc:
+            log(f"隐私策略品牌化更新失败: {exc}")
         # 默认文案只读；写入自定义文案接口为 /admin/v1/text/message/{kind}/{language}（扁平字段）。
         # Built-in texts are read-only; custom overrides use /admin/v1/text/message/... with flat fields.
         for lang in ("en", "zh"):
