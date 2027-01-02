@@ -527,7 +527,21 @@ def write_caddyfile(rt: "Runtime") -> Path:
             "    }",
         ]
     if web_static:
+        if rt.roles["console_bff"]:
+            # The OIDC callback belongs to the BFF even when Caddy serves the SPA.
+            lines += [
+                "    handle /ui/console/auth/callback {",
+                f"        reverse_proxy {bff_up}",
+                "    }",
+            ]
         lines += [
+            "    @consent path /ui/console/oauth/consent /ui/console/auth/result",
+            "    header @consent {",
+            "        X-Frame-Options DENY",
+            '        Content-Security-Policy "frame-ancestors \'none\'; base-uri \'none\'"',
+            "        Referrer-Policy no-referrer",
+            "        Cache-Control no-store",
+            "    }",
             "    @webconfig path /ui/console/runtime-config.js",
             "    handle @webconfig {",
             f"        root * {rt.run_dir}",

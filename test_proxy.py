@@ -34,6 +34,18 @@ class ProxyConfigTests(unittest.TestCase):
         self.assertIn("reverse_proxy 127.0.0.1:8082", text)
         self.assertNotIn("@mcp", text)
 
+    def test_console_auth_callback_precedes_static_fallback(self):
+        self._load("  console_bff_port: 8082\nroles:\n  web: true\n")
+        dist = self.rt.root / "console"
+        (dist / "current").mkdir(parents=True)
+        (dist / "current" / "index.html").write_text("<html></html>")
+        self.rt.env["CONSOLE_WEB_DIST"] = str(dist)
+        text = write_caddyfile(self.rt).read_text()
+        callback = "handle /ui/console/auth/callback {\n        reverse_proxy 127.0.0.1:8082"
+        self.assertLess(text.index(callback), text.index("handle_path /ui/console/*"))
+        self.assertIn("@consent path /ui/console/oauth/consent /ui/console/auth/result", text)
+        self.assertIn("frame-ancestors 'none'", text)
+
     def test_http_mode_mcp_goes_through_proxy(self):
         self._load("  console_bff_port: 8082\nroles:\n  mcp: true\n")
         self.assertEqual(self.rt.env["CONSOLE_MCP_PUBLIC_URL"], "http://localhost:8080/mcp")
