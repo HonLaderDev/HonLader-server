@@ -3,6 +3,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import honlader_server
 from honlader_server import CONFIG_KEYS, CONFIG_TEMPLATE, Runtime, ensure_caddy, write_caddyfile
 
 
@@ -235,14 +236,18 @@ class CaddyBinaryTests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.rt = Runtime(Path(tmp.name))
 
-    def test_system_path_wins_over_data_dir_copy(self):
+    def test_system_local_bin_wins_over_data_dir_copy(self):
         local = self.rt.root / "bin" / "caddy"
         local.parent.mkdir(parents=True)
         local.write_bytes(b"stale")
+        system = self.rt.root / "system-caddy"
+        system.write_bytes(b"system")
+        self.addCleanup(setattr, honlader_server, "SYSTEM_CADDY", honlader_server.SYSTEM_CADDY)
+        honlader_server.SYSTEM_CADDY = system
         orig_which = shutil.which
         shutil.which = lambda name: "/usr/bin/caddy" if name == "caddy" else None
         self.addCleanup(setattr, shutil, "which", orig_which)
-        self.assertEqual(ensure_caddy(self.rt), Path("/usr/bin/caddy"))
+        self.assertEqual(ensure_caddy(self.rt), system)
 
     def test_explicit_binary_wins_over_system_path(self):
         explicit = self.rt.root / "custom-caddy"
