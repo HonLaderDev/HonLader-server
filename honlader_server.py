@@ -72,6 +72,7 @@ CONFIG_KEYS = {
     "endpoints.zitadel_external_url": "HONLADER_ZITADEL_EXTERNAL_URL",
     "endpoints.login_base_uri": "HONLADER_LOGIN_BASE_URI",
     "endpoints.console_bff_url": "HONLADER_CONSOLE_BFF_URL",
+    "endpoints.account_mcp_origin": "ACCOUNT_MCP_ORIGIN",
     "endpoints.account_bff_url": "HONLADER_ACCOUNT_BFF_URL",
     "endpoints.mcp_url": "HONLADER_MCP_URL",
     "network.domain": "HONLADER_DOMAIN",
@@ -154,6 +155,7 @@ endpoints:
   zitadel_external_url:     # ZITADEL 对外 issuer，例 http://10.0.0.1:8080
   login_base_uri:           # HonLader-login 基地址，例 http://10.0.0.3:3000/ui/v2/login/
   console_bff_url:          # Console BFF 对外地址，例 http://10.0.0.4:8080
+  account_mcp_origin:       # 异机部署时指向 Console BFF 的内部 HTTPS 源站，同机自动配置
   account_bff_url:          # 异机部署时的账号中心内网地址
   mcp_url:                  # 远程 MCP 上游地址，例 http://10.0.0.5:9092（仅 proxy 分机转发 /mcp 时需要）
 
@@ -507,6 +509,11 @@ def write_caddyfile(rt: "Runtime") -> Path:
     lines = ["{", "    admin off", "}", "", site + " {"]
     if tls_directive:
         lines.append("    " + tls_directive)
+    lines += [
+        "    handle /internal/account/* {",
+        '        respond "Not found" 404',
+        "    }",
+    ]
     lines += account_routes(rt)
     if login_up:
         lines += [
@@ -757,6 +764,7 @@ class Runtime:
         env = os.environ.copy()
         env.update(cfg)
         env.update(self.secrets)
+        env.pop("HONLADER_ACCOUNT_MCP_KEY", None)
         # Do not pass legacy Console machine credentials to child processes.
         # 兼容旧的配置文件，子进程不再接收旧版 Console 机器凭据。
         for key in list(env):
@@ -1431,10 +1439,33 @@ def wait_until(label: str, check: Callable[[], bool], timeout: float,
     raise RuntimeError(f"等待 {label} 超时")
 
 
+def account_mcp_env(rt: Runtime) -> tuple[dict[str, str], dict[str, str]]:
+    """Return private child overrides, never shared with unrelated services."""
+    origin = rt.cfg.get("ACCOUNT_MCP_ORIGIN", "").rstrip("/")
+    key = rt.secrets.get("HONLADER_ACCOUNT_MCP_KEY", "")
+    if rt.roles["console_bff"] and rt.roles["account_bff"]:
+        bind = rt.env["HONLADER_LOCAL_BIND"]
+        if bind in ("localhost", "0.0.0.0", "::"):
+            bind = "127.0.0.1"
+        origin = f"http://{bind}:{rt.env['HONLADER_CONSOLE_BFF_PORT']}"
+        key = pysecrets.token_hex(32)
+    elif rt.roles["account_bff"] and origin:
+        if not origin.startswith("https://") or len(key) < 32:
+            raise RuntimeError("跨机授权查询需要内部 HTTPS 源站和 HONLADER_ACCOUNT_MCP_KEY")
+    elif not (rt.roles["console_bff"] and key):
+        return {}, {}
+    if len(key) < 32:
+        raise RuntimeError("HONLADER_ACCOUNT_MCP_KEY 长度不足")
+    private = {"HONLADER_ACCOUNT_MCP_KEY": key}
+    account = {**private, "ACCOUNT_MCP_ORIGIN": origin} if rt.roles["account_bff"] else {}
+    return account, private if rt.roles["console_bff"] else {}
+
+
 def supervisor(rt: Runtime) -> None:
     rt.load()
     roles = rt.roles
     e = rt.env
+    account_grants, console_grants = account_mcp_env(rt)
     login_release = rt.login_release() if roles["login"] else None
     if login_release is not None:
         rt.login_env()  # Fail before launching any dependencies.
@@ -1523,6 +1554,7 @@ def supervisor(rt: Runtime) -> None:
             "ACCOUNT_REDIS_ADDR": f"{e['HONLADER_REDIS_HOST']}:{e['HONLADER_REDIS_PORT']}",
             "ACCOUNT_REDIS_KEY_PREFIX": f"{e['HONLADER_STACK']}-account:",
         }
+        env.update(account_grants)
         return create_with_env("account-bff", [str(binary)], root, env)
 
     def ops_cmd() -> list[str]:
@@ -1583,7 +1615,7 @@ def supervisor(rt: Runtime) -> None:
         "zitadel": lambda: create("zitadel", zitadel_cmd(), rt.root),
         "login": login_service,
         "account-bff": account_service,
-        "console-bff": lambda: create("console-bff", bff_cmd(), Path(e["CONSOLE_BFF_ROOT"])),
+        "console-bff": lambda: create_with_env("console-bff", bff_cmd(), Path(e["CONSOLE_BFF_ROOT"]), {**e, **console_grants}),
         "ops": lambda: create_with_env("ops", ops_cmd(), rt.root, ops_env()),
         "mcp": lambda: create_with_env("mcp", mcp_cmd(), Path(e["HONLADER_MCP_ROOT"]), mcp_env()),
         "proxy": lambda: create_with_env("proxy", proxy_cmd(), rt.root, proxy_env()),

@@ -3,7 +3,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from honlader_server import CONFIG_KEYS, CONFIG_TEMPLATE, Runtime, ensure_caddy, write_caddyfile
+from honlader_server import CONFIG_KEYS, CONFIG_TEMPLATE, Runtime, account_mcp_env, ensure_caddy, write_caddyfile
 
 
 class ProxyConfigTests(unittest.TestCase):
@@ -45,6 +45,21 @@ class ProxyConfigTests(unittest.TestCase):
         self.assertLess(text.index(callback), text.index("handle_path /ui/console/*"))
         self.assertIn("@consent path /ui/console/oauth/consent /ui/console/auth/result", text)
         self.assertIn("frame-ancestors 'none'", text)
+
+    def test_private_account_grants(self):
+        self._load("  console_bff_port: 8082\nroles:\n  account_bff: true\n")
+        account, console = account_mcp_env(self.rt)
+        self.assertEqual(account["ACCOUNT_MCP_ORIGIN"], "http://127.0.0.1:8082")
+        self.assertEqual(account["HONLADER_ACCOUNT_MCP_KEY"], console["HONLADER_ACCOUNT_MCP_KEY"])
+        self.assertNotIn("HONLADER_ACCOUNT_MCP_KEY", self.rt.env)
+        self.assertIn("handle /internal/account/*", write_caddyfile(self.rt).read_text())
+        self.rt.roles["console_bff"] = False
+        self.assertEqual(account_mcp_env(self.rt), ({}, {}))
+        self.rt.cfg["ACCOUNT_MCP_ORIGIN"] = "https://console.internal"
+        with self.assertRaises(RuntimeError):
+            account_mcp_env(self.rt)
+        self.rt.secrets["HONLADER_ACCOUNT_MCP_KEY"] = "k" * 32
+        self.assertEqual(account_mcp_env(self.rt)[0]["ACCOUNT_MCP_ORIGIN"], "https://console.internal")
 
     def test_http_mode_mcp_goes_through_proxy(self):
         self._load("  console_bff_port: 8082\nroles:\n  mcp: true\n")
