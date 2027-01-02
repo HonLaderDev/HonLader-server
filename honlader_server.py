@@ -53,6 +53,12 @@ REPO = Path(__file__).resolve().parent
 # config.yaml 字段 -> 内部键名 / config.yaml key -> internal key
 CONFIG_KEYS = {
     "stack.name": "HONLADER_STACK",
+    "roles.umami": "HONLADER_ROLE_UMAMI",
+    "analytics.port": "HL_UMAMI_PORT",
+    "analytics.root": "HL_UMAMI_ROOT",
+    "analytics.node_id": "HL_NODE_ID",
+    "analytics.name": "HL_NODE_NAME",
+    "analytics.sites": "HL_SITES",
     "roles.postgres": "HONLADER_ROLE_POSTGRES",
     "roles.redis": "HONLADER_ROLE_REDIS",
     "roles.zitadel": "HONLADER_ROLE_ZITADEL",
@@ -133,6 +139,7 @@ stack:
 # 本机承担的角色：true=本机运行该服务，false=不启动、连接 endpoints 中的远端地址
 # 拆分部署示例：A 机只开 zitadel；B 机开 postgres+redis；C 机开 login；D 机开 console_bff
 roles:
+  umami: false             # 每台主机一个实例，详见 analytics/README.md
   postgres: true            # 本机 PostgreSQL
   redis: true               # 本机 Redis
   zitadel: true             # 本机 ZITADEL
@@ -468,6 +475,11 @@ def account_routes(rt: "Runtime") -> list[str]:
     return lines
 
 
+def analytics_proxy_only(rt: "Runtime") -> bool:
+    return (rt.roles.get("umami", False) and not rt.cfg.get("HONLADER_CONSOLE_BFF_URL")
+            and not any(rt.roles.get(k) for k in ("account_web", "console_bff", "web", "login", "account_bff", "zitadel", "mcp")))
+
+
 def write_caddyfile(rt: "Runtime") -> Path:
     """按当前配置生成单端口 Caddyfile；Host 头原样透传，/mcp 支持流式响应，独立 Web 由 Caddy 静态托管。"""
     e = rt.env
@@ -503,7 +515,7 @@ def write_caddyfile(rt: "Runtime") -> Path:
             raise RuntimeError(f"roles.web 开启时缺少前端发布目录 {web_dist}/index.html")
         if not rt.roles["proxy"]:
             raise RuntimeError("roles.web 需要同时开启 roles.proxy（由 Caddy 静态托管 Web）")
-    elif not bff_up and not rt.roles.get("account_web"):
+    elif not bff_up and not rt.roles.get("account_web") and not rt.roles.get("umami"):
         raise RuntimeError("roles.proxy 开启时必须在本机运行 console_bff 或配置 endpoints.console_bff_url")
 
     lines = ["{", "    admin off", "}", "", site + " {"]
@@ -528,6 +540,23 @@ def write_caddyfile(rt: "Runtime") -> Path:
             "        file_server",
             "    }",
         ]
+    analytics_only = analytics_proxy_only(rt)
+    if analytics_only:
+        bff_up = login_up = ""
+        lines += ['    handle /_hl/analytics/ready {', '        respond 204', '    }']
+    if rt.roles.get("umami"):
+        lines += [
+            "    handle /_hl/analytics/view {",
+            f"        reverse_proxy 127.0.0.1:{int(e.get('HL_UMAMI_PORT') or 3100)} {{",
+            "            header_up X-HL-IP {remote_host}",
+            "            header_up -Cookie",
+            "            header_up -Authorization",
+            "            header_up -Referer",
+            "        }",
+            "    }",
+        ]
+    else:
+        lines += ['    handle /_hl/analytics/view {', '        respond 204', '    }']
     lines += account_routes(rt)
     if login_up:
         lines += [
@@ -590,7 +619,7 @@ def write_caddyfile(rt: "Runtime") -> Path:
             "        }",
             "    }",
         ]
-    elif web_static or rt.roles.get("account_web"):
+    elif web_static or rt.roles.get("account_web") or analytics_only:
         lines += ["    handle {", '        respond "Not found" 404', "    }"]
     lines.append("}")
     rt.run_dir.mkdir(parents=True, exist_ok=True)
@@ -688,7 +717,7 @@ class Runtime:
         self.login_dist = self._resolve_path(cfg.get("HONLADER_LOGIN_DIST"), REPO.parent / "HonLader-login" / "dist")
         self.roles = {name: cfg.get(f"HONLADER_ROLE_{name.upper()}", "true").lower() == "true"
                       for name in ("postgres", "redis", "zitadel", "login", "console_bff")}
-        for role in ("account_bff", "account_web"):
+        for role in ("account_bff", "account_web", "umami"):
             self.roles[role] = cfg.get("HONLADER_ROLE_" + role.upper(), "false").lower() == "true"
         self.roles["ops"] = cfg.get("HONLADER_ROLE_OPS", "false").lower() == "true"
         self.roles["mcp"] = cfg.get("HONLADER_ROLE_MCP", "false").lower() == "true"
@@ -747,7 +776,9 @@ class Runtime:
             self.roles[k] for k in ("postgres", "redis", "zitadel", "login", "console_bff", "mcp", "ops"))
         account_only = self.roles["account_bff"] and not any(
             self.roles[k] for k in ("console_bff", "zitadel", "login", "mcp"))
-        if account_only:
+        if self.roles["umami"] and not any(self.roles[k] for k in ("console_bff","account_bff","zitadel","login","web","mcp")):
+            required = {}
+        elif account_only:
             required = {"endpoints.redis_host": redis_host, "endpoints.zitadel_api_url": zitadel_api}
         elif login_only:
             required = {"endpoints.zitadel_api_url": zitadel_api}
@@ -778,6 +809,7 @@ class Runtime:
         env = os.environ.copy()
         env.update(cfg)
         env.update(self.secrets)
+        env.pop("HL_UMAMI_DATABASE_URL", None)
         env.pop("HONLADER_ACCOUNT_MCP_KEY", None)
         # Do not pass legacy Console machine credentials to child processes.
         # 兼容旧的配置文件，子进程不再接收旧版 Console 机器凭据。
@@ -1255,6 +1287,9 @@ class Runtime:
         print("本机角色: " + (", ".join(k for k, v in self.roles.items() if v) or "无"))
         def probe(name: str, target: str, ok: bool) -> None:
             print(f"{name} {target}: {'OK' if ok else 'DOWN'}" if target else f"{name}: 未配置")
+        if self.roles.get("umami"):
+            target = "http://127.0.0.1:" + (e.get("HL_UMAMI_PORT") or "3100")
+            probe("Umami", target, http_ok(target+"/healthz"))
         probe("PostgreSQL", f"{e['HONLADER_PG_HOST']}:{e['HONLADER_PG_PORT']}" if e['HONLADER_PG_HOST'] else "",
               tcp_ok(e['HONLADER_PG_HOST'], int(e['HONLADER_PG_PORT'])) if e['HONLADER_PG_HOST'] else False)
         probe("Redis", f"{e['HONLADER_REDIS_HOST']}:{e['HONLADER_REDIS_PORT']}" if e['HONLADER_REDIS_HOST'] else "",
@@ -1497,7 +1532,7 @@ def supervisor(rt: Runtime) -> None:
     login_release = rt.login_release() if roles["login"] else None
     if login_release is not None:
         rt.login_env()  # Fail before launching any dependencies.
-    active = [name for name in ("postgres", "redis", "zitadel", "login", "console-bff", "account-bff", "account-web", "ops", "mcp", "proxy", "web")
+    active = [name for name in ("umami", "postgres", "redis", "zitadel", "login", "console-bff", "account-bff", "account-web", "ops", "mcp", "proxy", "web")
               if roles.get(name.replace("-", "_"), False)]
     if roles["web"] and not roles["proxy"]:
         raise RuntimeError("roles.web 需要同时开启 roles.proxy（由 Caddy 静态托管 Web）")
@@ -1738,6 +1773,24 @@ def supervisor(rt: Runtime) -> None:
         else:
             wait_remote_zitadel()
 
+        import hl_analytics
+        local_analytics = False
+        if roles["umami"]:
+            try:
+                analytics_root, analytics_env = hl_analytics.prepare(rt)
+                builders["umami"] = lambda: create_with_env("umami", ["node", "honlader-node.mjs"], analytics_root, analytics_env)
+                builders["umami"]().start()
+                wait_until("Umami", lambda: http_ok("http://127.0.0.1:" + analytics_env["PORT"] + "/healthz"), 20, abort=restart_event)
+                local_analytics = True
+            except (OSError, RuntimeError, ValueError, TypeError, KeyError, subprocess.SubprocessError) as exc:
+                log("Umami 未就绪，主服务继续启动 " + type(exc).__name__)
+        if roles["console_bff"]:
+            try:
+                console_grants["HL_ANALYTICS_NODES"] = hl_analytics.registry(rt, local_analytics)
+            except (OSError, ValueError, TypeError):
+                log("统计节点配置无效，继续启动 Console")
+                console_grants["HL_ANALYTICS_NODES"] = ""
+
         if roles["login"]:
             if not rt.secrets.get("ZITADEL_LOGIN_CLIENT_PAT"):
                 wait_until("Login Client", (rt.data / "login-client.pat").is_file, 120, abort=restart_event)
@@ -1794,6 +1847,8 @@ def supervisor(rt: Runtime) -> None:
             log(f"启动统一入口 Caddy {entry}")
             builders["proxy"]().start()
             probe = f"{entry}/ui/account/" if roles["account_web"] else (f"{entry}/ui/console" if roles["web"] else f"{entry}/api/v1/health")
+            if analytics_proxy_only(rt):
+                probe = entry + "/_hl/analytics/ready"
             wait_until("统一入口 Caddy", lambda: http_ok(
                 probe, insecure=(scheme == "https")), 60, abort=restart_event)
 

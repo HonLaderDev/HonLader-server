@@ -6,6 +6,8 @@
 
 HonLader 本地/分布式运行器：一个 Python 文件管理 PostgreSQL、Redis、ZITADEL、HonLader-login、Console BFF、Caddy 统一入口与可选远程 MCP 的初始化、启动、日志汇总与守护。不依赖 systemd、Docker 或 process-compose；可直接运行，也可由 [orckit](https://github.com/dominicbartl/orckit) 等进程管理器托管。
 
+**访问统计**　启用 `roles.umami` 后，同机应用共用一个统计进程和独立的统计库，每个应用分配独立站点。详见[单机多站点与跨服务器部署](analytics/README.md)。
+
 **单端口入口**：`roles.proxy: true` 时由 Caddy 把 Console、登录页、ZITADEL 协议与远程 MCP 统一到一个端口，其余 HTTP 服务只绑定 `network.local_bind`。本地用 HTTP，公网只需把 `external_scheme` 改为 `https` 即可启用自动证书。
 
 **独立 Web**：`roles.web: true` 让 Caddy 在该节点静态托管 `HonLader-console-web/dist/current`，浏览器通过 `web.api_base_url` 跨域调用另一台机器上的 Console BFF；Web 与 BFF 可完全分离部署。
